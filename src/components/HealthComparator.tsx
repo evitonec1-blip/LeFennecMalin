@@ -2025,6 +2025,43 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     setModalConsentAccepted(false);
   };
 
+  const buildHealthLeadPayload = (
+    type: string,
+    extra: Record<string, any> = {}
+  ) => {
+    const resolvedCaisseId = filters.currentInsurerId || currentCaisseId;
+    const currentCaisseName =
+      CAISSES_MALADIE.find((c) => c.id === resolvedCaisseId)?.name || "";
+    const effectiveCurrentPremium =
+      filters.currentPremium !== undefined && filters.currentPremium > 0
+        ? filters.currentPremium
+        : currentPremiumInput || 0;
+    const effectiveCommune = selectedLocality || resolvedInfo?.city || "";
+
+    return {
+      type,
+      lead: { ...formData },
+      filters: {
+        ...filters,
+        npa: filters.zipCode,
+        commune: effectiveCommune,
+        currentInsurerId: resolvedCaisseId,
+        currentCaisseName,
+        currentPremium: effectiveCurrentPremium,
+      },
+      details: {
+        language,
+        selectedLocality: effectiveCommune,
+        selectedRegionCode,
+        currentCaisseName,
+        currentPremiumInput,
+        userHasEditedCurrentPremium,
+        consentAccepted: modalConsentAccepted || consentAccepted,
+      },
+      ...extra,
+    };
+  };
+
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData.firstName || !formData.lastName || !formData.email || !formData.phone) {
@@ -2043,12 +2080,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          type: 'health',
-          lead: formData,
-          filters: filters,
-          caisse: selectedCaisse
-        })
+        body: JSON.stringify(buildHealthLeadPayload('health', { caisse: selectedCaisse }))
       });
     } catch (err) {
       console.error("[SubmitError]", err);
@@ -3481,11 +3513,11 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                         setVerificationCodeInput('');
                                       }
 
-                                      // Log lead as pre-verify
+                                      // Log lead as pre-verify with all form fields
                                       fetch('/api/submit-lead', {
                                         method: 'POST',
                                         headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({ type: 'health_pre_verify', lead: formData, filters })
+                                        body: JSON.stringify(buildHealthLeadPayload('health_pre_verify'))
                                       }).catch(() => {});
 
                                       setIsSendingCode(false);
@@ -3595,11 +3627,11 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                         return;
                                       }
 
-                                      // Submit final lead log
+                                      // Submit final lead log with all form fields
                                       fetch('/api/submit-lead', {
                                         method: 'POST',
                                         headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({ type: 'health_verified', lead: formData, filters })
+                                        body: JSON.stringify(buildHealthLeadPayload('health_verified'))
                                       }).catch(() => {});
 
                                       setIsAnalyzing(true);

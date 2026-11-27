@@ -262,6 +262,49 @@ function getLogoData() {
   return null;
 }
 
+function escapeHtml(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizeHeader(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  return String(value).replace(/[\r\n]+/g, " ").trim();
+}
+
+function formatDateCH(isoDate?: string): string {
+  if (!isoDate || typeof isoDate !== "string") return "Non spécifiée";
+  const parts = isoDate.split("-");
+  if (parts.length === 3) {
+    return `${parts[2]}.${parts[1]}.${parts[0]}`;
+  }
+  return isoDate;
+}
+
+function computeAgeFromBirthDate(isoDate?: string): number | null {
+  if (!isoDate || typeof isoDate !== "string") return null;
+  const parsed = new Date(isoDate);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const now = new Date();
+  let age = now.getFullYear() - parsed.getFullYear();
+  const m = now.getMonth() - parsed.getMonth();
+  if (m < 0 || (m === 0 && now.getDate() < parsed.getDate())) {
+    age--;
+  }
+  return age >= 0 && age <= 120 ? age : null;
+}
+
+function formatBoolFr(val: unknown, trueText = "Oui", falseText = "Non", unsetText = "Non renseigné"): string {
+  if (val === true) return trueText;
+  if (val === false) return falseText;
+  return unsetText;
+}
+
 // API endpoint to send real verification code via email
 app.post("/api/send-verification-code", async (req, res) => {
   try {
@@ -293,7 +336,8 @@ app.post("/api/send-verification-code", async (req, res) => {
     const logoData = getLogoData();
     const logoImgSrc = logoData ? "cid:fenneclogo" : "https://www.lefennecmalin.ch/fennec-logo.jpg";
 
-    const subject = `🔒 Votre code de sécurité Le Fennec Malin : ${generatedCode}`;
+    const safeFirstName = escapeHtml(firstName || "");
+    const subject = sanitizeHeader(`🔒 Votre code de sécurité Le Fennec Malin : ${generatedCode}`);
     const textBody = `Bonjour ${firstName || ''},\n\nVotre code de vérification pour accéder à votre comparatif d'assurances est : ${generatedCode}\n\nCe code est valable pendant 10 minutes.\n\nCordialement,\nL'équipe Le Fennec Malin`;
     const htmlBody = `
       <div style="font-family: Arial, Helvetica, sans-serif; padding: 0; color: #2F2921; max-width: 500px; border: 1px solid #ECE1D4; border-radius: 16px; background-color: #FCFAF8; margin: 0 auto; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
@@ -305,7 +349,7 @@ app.post("/api/send-verification-code", async (req, res) => {
           <p style="margin: 4px 0 0; font-size: 12px; color: #ECE1D4; font-weight: 500;">Code de vérification de sécurité</p>
         </div>
         <div style="padding: 24px;">
-          <p style="margin-top: 0; font-size: 14px; color: #2F2921;">Bonjour <strong>${firstName || ''}</strong>,</p>
+          <p style="margin-top: 0; font-size: 14px; color: #2F2921;">Bonjour <strong>${safeFirstName}</strong>,</p>
           <p style="font-size: 14px; color: #4A4036; line-height: 1.5;">Voici votre code de sécurité unique à 4 chiffres pour valider votre demande et débloquer vos résultats comparatifs :</p>
           <div style="text-align: center; margin: 24px 0; padding: 18px; background-color: #2F2921; color: #D36D53; font-size: 38px; font-weight: 900; letter-spacing: 12px; border-radius: 12px; box-shadow: 0 2px 6px rgba(0,0,0,0.12);">
             ${generatedCode}
@@ -424,18 +468,34 @@ app.post("/api/submit-lead", async (req, res) => {
       return res.status(400).json({ error: "Missing required lead contact fields." });
     }
 
-    const recipientEmail = "lefennecmalin@gmail.com";
-    const isHealth = type && (type.startsWith("health") || type === "health");
-    const isVerified = type && type.includes("verified");
+    const recipientEmail = process.env.LEAD_RECIPIENT_EMAIL || "lefennecmalin@gmail.com";
+    const isHealth = typeof type === "string" && type.startsWith("health");
+    const isVerified = typeof type === "string" && (type.includes("verified") || type === "health" || type === "life_pension");
+    const isPreVerify = typeof type === "string" && type.includes("pre_verify");
+    const leadStatusLabel = isPreVerify
+      ? "⏳ PRÉ-VÉRIFICATION (En attente code e-mail)"
+      : isVerified
+        ? "✅ LEAD VÉRIFIÉ / DEMANDE COMPLÈTE"
+        : "🔥 NOUVELLE DEMANDE";
 
     const logoData = getLogoData();
     // Always use CID for inline email images so email clients don't block base64
     const logoImgSrc = "cid:fenneclogo";
 
-    const timeSlotLabel = 
+    const timeSlotLabel =
       lead.timeSlot === "morning" ? "Matin (8h - 12h)" :
-      lead.timeSlot === "afternoon" ? "Après-midi (12h - 17h)" :
-      lead.timeSlot === "evening" ? "Soir (17h - 20h)" : "N'importe quand";
+      lead.timeSlot === "lunch" ? "Midi (12h - 14h)" :
+      lead.timeSlot === "afternoon" ? "Après-midi (14h - 17h)" :
+      lead.timeSlot === "evening" ? "Soir (17h - 20h)" :
+      lead.timeSlot === "anytime" ? "N'importe quand" :
+      lead.timeSlot ? String(lead.timeSlot) : "N'importe quand";
+
+    const langLabel = details?.language ? String(details.language).toUpperCase() : "FR";
+    const safeFirstName = escapeHtml(lead.firstName);
+    const safeLastName = escapeHtml(lead.lastName);
+    const safeEmail = escapeHtml(lead.email);
+    const safePhone = escapeHtml(lead.phone);
+    const safeTimeSlot = escapeHtml(timeSlotLabel);
 
     let subject = "";
     let textBody = "";
@@ -443,184 +503,276 @@ app.post("/api/submit-lead", async (req, res) => {
     let userConfirmationHtml = "";
     let userConfirmationText = "";
 
-    if (isHealth) {
-      const isAdult = filters?.ageCategory === "adult";
-      const isYoung = filters?.ageCategory === "young";
-      const ageCatLabel = isAdult ? "Adulte (26 ans et +)" : isYoung ? "Jeune adulte (19-25 ans)" : "Enfant (0-18 ans)";
-      const modelLabel = 
-        filters?.model === "telemed" ? "Télémédecine (Telmed)" :
-        filters?.model === "family" ? "Médecin de famille" :
-        filters?.model === "hmo" ? "HMO / Réseau de soins" : "Standard (Choix libre)";
-      
-      const suppInsurancesLabel = Array.isArray(filters?.supplementaryInsurances) && filters.supplementaryInsurances.length > 0
-        ? filters.supplementaryInsurances.join(", ")
-        : "Aucune / Non demandée";
+    const renderHtmlRows = (rows: Array<[string, string, boolean?]>) =>
+      rows.map(([label, val, highlight]) => `
+        <tr>
+          <td style="padding: 6px 8px 6px 0; font-weight: bold; color: #7F7366; width: 44%; vertical-align: top; border-bottom: 1px solid #F7F1EB;">${escapeHtml(label)}</td>
+          <td style="padding: 6px 0; color: ${highlight ? "#D36D53" : "#2F2921"}; font-weight: ${highlight ? "700" : "500"}; vertical-align: top; border-bottom: 1px solid #F7F1EB;">${escapeHtml(val)}</td>
+        </tr>
+      `).join("");
 
-      const currentPrem = filters?.currentPremium ? Number(filters.currentPremium) : null;
-      const computedPrem = caisse?.computedPremium ? Number(caisse.computedPremium) : null;
-      
-      let monthlySavingsStr = "A valider avec conseiller";
-      let annualSavingsStr = "A valider avec conseiller";
+    const renderTextRows = (rows: Array<[string, string]>) =>
+      rows.map(([label, val]) => `${label} : ${val}`).join("\n");
+
+    if (isHealth) {
+      const ageCatLabel =
+        filters?.ageCategory === "adult" ? "Adulte (26 ans et +)" :
+        filters?.ageCategory === "young" ? "Jeune adulte (19-25 ans)" :
+        filters?.ageCategory === "child" ? "Enfant (0-18 ans)" : "Non spécifiée";
+
+      const genderLabel =
+        filters?.gender === "M" ? "Homme" :
+        filters?.gender === "F" ? "Femme" :
+        filters?.gender === "none" ? "Non précisé" : "Non renseigné";
+
+      const nationalityLabel =
+        filters?.nationality === "swiss" ? "Nationalité suisse" :
+        filters?.nationality === "permis-c" ? "Permis C (Établissement)" :
+        filters?.nationality === "permis-b" ? "Permis B (Séjour)" :
+        filters?.nationality === "other" ? "Autre permis / Frontaliers" : "Non renseignée";
+
+      const householdLabel =
+        filters?.householdSize === "single" ? "Personne seule" :
+        filters?.householdSize === "couple" ? "Couple" :
+        filters?.householdSize === "family" ? "Famille avec enfant(s)" : "Non renseigné";
+
+      const modelNamesMap: Record<string, string> = {
+        family: "Médecin de famille",
+        telemed: "Télémédecine (Telmed)",
+        hmo: "HMO / Réseau de soins",
+        standard: "Standard (Libre choix)"
+      };
+      const selectedModelsArr: string[] = Array.isArray(filters?.selectedModels) && filters.selectedModels.length > 0
+        ? filters.selectedModels.map((m: string) => modelNamesMap[m] || m)
+        : [];
+      const modelLabel = selectedModelsArr.length > 0
+        ? selectedModelsArr.join(", ")
+        : (modelNamesMap[filters?.model] || "Tous les modèles");
+
+      const accidentExcluded = filters?.accidentCoverage === false || filters?.accident === false;
+      const accidentLabel = accidentExcluded ? "Exclue (Sans accident — couvert via employeur)" : "Incluse (Avec accident)";
+
+      const npaVal = filters?.zipCode || filters?.npa || lead.zipCode || "";
+      const communeVal = filters?.commune || details?.selectedLocality || lead.commune || "";
+      const zoneVal = filters?.zone ? `Région ${filters.zone}` : (details?.selectedRegionCode ? `Région ${details.selectedRegionCode}` : "");
+      const npaDisplay = [npaVal, communeVal, zoneVal ? `(${zoneVal})` : ""].filter(Boolean).join(" ") || "Non renseigné";
+
+      const fullAddress = [
+        lead.street && lead.houseNumber ? `${lead.street} ${lead.houseNumber}` : lead.street || null,
+        [npaVal, communeVal].filter(Boolean).join(" ") || null,
+        filters?.canton ? `Canton ${filters.canton}` : null
+      ].filter(Boolean).join(", ") || "Non spécifiée";
+
+      const birthDateRaw = filters?.birthDate || lead.birthDate;
+      const computedAge = computeAgeFromBirthDate(birthDateRaw);
+      const birthDateDisplay = birthDateRaw
+        ? `${formatDateCH(birthDateRaw)}${computedAge !== null ? ` (${computedAge} ans)` : ""}`
+        : (filters?.yearOfBirth || lead.birthYear ? `Année ${filters?.yearOfBirth || lead.birthYear}` : "Non spécifiée");
+
+      // Current insurance
+      const hasCurrentLabel = formatBoolFr(filters?.hasCurrentInsurer, "Oui, déjà assuré(e)", "Non (nouvelle affiliation / arrivée en Suisse)");
+      const currentCaisseName = filters?.currentCaisseName || filters?.currentCaisse || lead.currentCaisse || (filters?.currentInsurerId ? `ID ${filters.currentInsurerId}` : "Non renseignée");
+      const rawCurrentPrem = filters?.currentPremium ?? details?.currentPremiumInput;
+      const currentPrem = rawCurrentPrem !== undefined && rawCurrentPrem !== null && Number(rawCurrentPrem) > 0 ? Number(rawCurrentPrem) : null;
+      const yearsLabel =
+        filters?.yearsWithCurrent === 1 ? "Moins de 2 ans" :
+        filters?.yearsWithCurrent === 3 ? "2 à 5 ans" :
+        filters?.yearsWithCurrent === 5 ? "Plus de 5 ans" :
+        filters?.yearsWithCurrent ? `${filters.yearsWithCurrent} an(s)` : "Non renseignée";
+      const termLabel =
+        filters?.terminationOption === "december" ? "Pour le 1er janvier (résiliation avant fin nov.)" :
+        filters?.terminationOption === "june" ? "Pour le 1er juillet (franchise 300.- / standard)" :
+        filters?.terminationOption === "unknown" ? "À vérifier avec un conseiller" : "Non renseignée";
+
+      // Supplementary (LCA)
+      const suppLevelMap: Record<string, string> = {
+        none: "Aucune (LAMal de base uniquement)",
+        essential: "Essentielle (Ambulatoire / Prévention)",
+        confort: "Confort (Médecines douces + Dentaire)",
+        premium: "Premium (Complète + Privé / International)"
+      };
+      const suppLevelLabel = suppLevelMap[filters?.supplementaryType] || (Array.isArray(filters?.supplementaryInsurances) && filters.supplementaryInsurances.length > 0 ? filters.supplementaryInsurances.join(", ") : "Aucune (LAMal de base uniquement)");
+      const hospitalMap: Record<string, string> = {
+        none: "Aucune (Division commune LAMal)",
+        commune: "Division commune toute la Suisse",
+        "semi-private": "Division semi-privée (Chambre à 2 lits)",
+        private: "Division privée (Chambre individuelle)"
+      };
+      const hospitalLabel = hospitalMap[filters?.hospitalDivision] || "Non précisée";
+      const suppNeedsList: string[] = [];
+      if (filters?.hasAlternativeMedicine) suppNeedsList.push("Médecines douces / alternatives");
+      if (filters?.hasDental) suppNeedsList.push("Soins dentaires / orthodontie");
+      if (filters?.hasRiskySports) suppNeedsList.push("Sports à risque / montagne");
+      if (filters?.hasFrequentTravel) suppNeedsList.push("Voyages fréquents / étranger");
+      if (filters?.isExpecting) suppNeedsList.push("Maternité / grossesse prévue");
+      if (Array.isArray(filters?.supplementaryInsurances)) {
+        for (const item of filters.supplementaryInsurances) {
+          if (!suppNeedsList.includes(item)) suppNeedsList.push(item);
+        }
+      }
+      const suppNeedsDisplay = suppNeedsList.length > 0 ? suppNeedsList.join(", ") : "Aucun besoin spécifique coché";
+
+      // Health & Service preferences
+      const servicePrefMap: Record<string, string> = {
+        online: "100% digital / application mobile",
+        human: "Conseiller dédié / agence locale",
+        hybrid: "Hybride (digital + contact humain)"
+      };
+      const serviceImpMap: Record<string, string> = {
+        low: "Secondaire (prix prioritaire)",
+        medium: "Équilibrée",
+        high: "Très élevée (remboursement rapide)"
+      };
+      const prioMap: Record<string, string> = {
+        price: "Prix le plus bas",
+        coverage: "Couverture maximale",
+        reputation: "Qualité & satisfaction client",
+        flexibility: "Flexibilité des modèles"
+      };
+
+      const computedPrem = caisse?.computedPremium !== undefined && caisse?.computedPremium !== null ? Number(caisse.computedPremium) : null;
+      const rawGrossPrem = caisse?.rawPremium !== undefined && caisse?.rawPremium !== null ? Number(caisse.rawPremium) : null;
+
+      let monthlySavingsStr = "À valider avec conseiller";
+      let annualSavingsStr = "À valider avec conseiller";
       if (currentPrem && computedPrem && currentPrem > computedPrem) {
         monthlySavingsStr = `CHF ${(currentPrem - computedPrem).toFixed(2)} / mois`;
         annualSavingsStr = `CHF ${((currentPrem - computedPrem) * 12).toFixed(2)} / an`;
       }
 
-      const fullAddress = [
-        lead.street && lead.houseNumber ? `${lead.street} ${lead.houseNumber}` : lead.street || null,
-        (filters?.npa || lead.zipCode) && (filters?.commune || lead.commune) 
-          ? `${filters?.npa || lead.zipCode} ${filters?.commune || lead.commune}` 
-          : (filters?.npa || lead.zipCode) || (filters?.commune || lead.commune) || null,
-        filters?.canton ? `Canton : ${filters.canton}` : null
-      ].filter(Boolean).join(", ") || "Non spécifiée";
+      const personalRows: Array<[string, string, boolean?]> = [
+        ["Prénom & Nom", `${lead.firstName} ${lead.lastName}`, true],
+        ["Adresse E-mail", lead.email, true],
+        ["Téléphone Mobile", lead.phone, true],
+        ["Créneau de rappel", timeSlotLabel],
+        ["Date de naissance", birthDateDisplay],
+        ["Tranche d'âge LAMal", ageCatLabel],
+        ["Genre", genderLabel],
+        ["Nationalité / Permis", nationalityLabel],
+        ["Taille du ménage", householdLabel],
+        ["Adresse / Localisation", fullAddress],
+        ["Langue / Consentement nLPD", `${langLabel} — ${details?.consentAccepted === false ? "Non confirmé" : "Accepté (nLPD)"}`]
+      ];
 
-      subject = `${isVerified ? "✅ [LEAD VÉRIFIÉ]" : "🔥 [NOUVEAU LEAD]"} Assurance Maladie (LAMal) - ${lead.firstName} ${lead.lastName}`;
+      const situationRows: Array<[string, string, boolean?]> = [
+        ["Canton de résidence", filters?.canton || "Non renseigné", true],
+        ["NPA / Commune / Région", npaDisplay],
+        ["Déjà assuré(e) en Suisse", hasCurrentLabel],
+        ["Caisse maladie actuelle", currentCaisseName],
+        ["Prime actuelle déclarée", currentPrem ? `CHF ${currentPrem.toFixed(2)} / mois` : "Non renseignée"],
+        ["Ancienneté caisse actuelle", yearsLabel],
+        ["Échéance de résiliation", termLabel],
+        ["Franchise annuelle LAMal", `CHF ${filters?.franchise ?? "300"}.- / an`, true],
+        ["Couverture Accident (SLA)", accidentLabel],
+        ["Modèle(s) souhaité(s)", modelLabel]
+      ];
+
+      const lcaAndPrefsRows: Array<[string, string, boolean?]> = [
+        ["Niveau LCA souhaité", suppLevelLabel],
+        ["Division hospitalière", hospitalLabel],
+        ["Options LCA cochées", suppNeedsDisplay],
+        ["Maladies chroniques", formatBoolFr(filters?.hasChronicConditions)],
+        ["Traitements médicaux en cours", formatBoolFr(filters?.hasActiveTreatments)],
+        ["Antécédents médicaux / hosp.", formatBoolFr(filters?.hasMedicalHistory)],
+        ["Préférence de service", servicePrefMap[filters?.servicePreference] || "Non renseignée"],
+        ["Importance service client", serviceImpMap[filters?.clientServiceImportance] || "Non renseignée"],
+        ["Budget mensuel max.", filters?.maxMonthlyBudget ? `CHF ${Number(filters.maxMonthlyBudget)}.- / mois` : "Non spécifié"],
+        ["Priorité de comparaison", prioMap[filters?.comparisonPriority] || "Non renseignée"]
+      ];
+
+      const selectedOfferRows: Array<[string, string]> = [
+        ["Caisse sélectionnée", caisse?.name || "Simulation comparative générale (aucune caisse spécifique cliquée)"],
+        ["Modèle de l'offre", caisse?.realModelName || caisse?.modelType || modelLabel],
+        ["Prime nette mensuelle (après -4.75 CHF)", computedPrem ? `CHF ${computedPrem.toFixed(2)} / mois` : "Non sélectionnée"],
+        ["Prime brute OFSP", rawGrossPrem ? `CHF ${rawGrossPrem.toFixed(2)} / mois` : "N/A"],
+        ["Note satisfaction client", caisse?.rating ? `${caisse.rating} / 6` : "N/A"],
+        ["Économie mensuelle estimée", monthlySavingsStr],
+        ["Économie annuelle estimée", annualSavingsStr]
+      ];
+
+      subject = sanitizeHeader(`${isPreVerify ? "⏳ [PRÉ-VÉRIF]" : isVerified ? "✅ [LEAD VÉRIFIÉ]" : "🔥 [NOUVEAU LEAD]"} Assurance Maladie (LAMal) - ${lead.firstName} ${lead.lastName}`);
 
       textBody = `
-=== DEMANDE D'OFFRE ASSURANCE MALADIE (LAMal) ===
-Status: ${isVerified ? "VÉRIFIÉ PAR CODE E-MAIL" : "En cours"}
+=== RAPPORT COMPLET ASSURANCE MALADIE (LAMal & LCA) ===
+Statut : ${leadStatusLabel}
+Type d'événement : ${type || "health"}
 
---- 1. INFORMATIONS ET COORDONNÉES DU PROSPECT ---
-Nom complet : ${lead.firstName} ${lead.lastName}
-E-mail : ${lead.email}
-Téléphone : ${lead.phone}
-Créneau de rappel : ${timeSlotLabel}
-Adresse complète : ${fullAddress}
-Année de naissance : ${filters?.yearOfBirth || lead.birthYear || "Non spécifiée"}
-Tranche d'âge LAMal : ${ageCatLabel}
-Couverture Accident (SLA) : ${filters?.accident === false ? "Exclue (Sans accident)" : "Incluse (Avec accident)"}
+--- 1. COORDONNÉES & PROFIL PERSONNEL ---
+${renderTextRows(personalRows.map(([k, v]) => [k, v]))}
 
---- 2. SITUATION ET CRITÈRES DE SIMULATION ---
-Canton de résidence : ${filters?.canton || "N/A"}
-NPA / Commune : ${filters?.npa || "N/A"} - ${filters?.commune || "N/A"}
-Caisse actuelle : ${filters?.currentCaisse || lead.currentCaisse || "Non renseignée"}
-Prime actuelle payée : ${currentPrem ? `CHF ${currentPrem.toFixed(2)} / mois` : "Non renseignée"}
-Franchise choisie : CHF ${filters?.franchise || "300"}.- / an
-Modèle choisi : ${modelLabel}
-Assurances complémentaires souhaitées : ${suppInsurancesLabel}
+--- 2. LOCALISATION, CAISSE ACTUELLE & LAMal ---
+${renderTextRows(situationRows.map(([k, v]) => [k, v]))}
 
---- 3. OFFRE ET CAISSE SÉLECTIONNÉE ---
-Caisse choisie : ${caisse?.name || "N/A"}
-Prime mensuelle calculée : ${computedPrem ? `CHF ${computedPrem.toFixed(2)} / mois` : "N/A"}
-Économie mensuelle estimée : ${monthlySavingsStr}
-Économie annuelle estimée : ${annualSavingsStr}
-      `;
+--- 3. ASSURANCES COMPLÉMENTAIRES (LCA), SANTÉ & PRÉFÉRENCES ---
+${renderTextRows(lcaAndPrefsRows.map(([k, v]) => [k, v]))}
+
+--- 4. OFFRE SÉLECTIONNÉE & ÉCONOMIE ---
+${renderTextRows(selectedOfferRows)}
+      `.trim();
 
       htmlBody = `
-        <div style="font-family: Arial, Helvetica, sans-serif; line-height: 1.6; color: #2F2921; max-width: 650px; border: 1px solid #ECE1D4; border-radius: 16px; overflow: hidden; margin: 0 auto; background-color: #FFFFFF; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
-          <!-- Header Banner -->
+        <div style="font-family: Arial, Helvetica, sans-serif; line-height: 1.55; color: #2F2921; max-width: 680px; border: 1px solid #ECE1D4; border-radius: 16px; overflow: hidden; margin: 0 auto; background-color: #FFFFFF; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
           <div style="background-color: #2F2921; color: #FFFFFF; padding: 24px; text-align: center; border-bottom: 4px solid #D36D53;">
             <div style="margin-bottom: 10px;">
               <img src="${logoImgSrc}" alt="Le Fennec Malin" style="width: 68px; height: 68px; border-radius: 50%; object-fit: cover; border: 3px solid #D36D53; display: inline-block; vertical-align: middle;" />
             </div>
             <h1 style="margin: 0; font-size: 22px; font-weight: 800; letter-spacing: 1px; color: #FFFFFF;">LE FENNEC MALIN 🇨🇭</h1>
             <p style="margin: 6px 0 0; font-size: 13px; color: #ECE1D4; font-weight: 500;">
-              ${isVerified ? "✅ LEAD VÉRIFIÉ — Assurance Maladie (LAMal)" : "🔥 NOUVELLE DEMANDE — Assurance Maladie (LAMal)"}
+              ${escapeHtml(leadStatusLabel)} — Assurance Maladie (LAMal &amp; LCA)
             </p>
           </div>
 
-          <div style="padding: 28px; background-color: #FCFAF8;">
-            <!-- Prospect Details -->
-            <div style="margin-bottom: 24px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 20px;">
-              <h3 style="color: #D36D53; font-size: 15px; margin-top: 0; margin-bottom: 14px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
-                👤 1. Coordonnées & Adresse du Prospect
+          <div style="padding: 24px; background-color: #FCFAF8;">
+            <div style="margin-bottom: 20px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
+                👤 1. Coordonnées &amp; Profil Personnel
               </h3>
-              <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366; width: 42%;">Prénom & Nom :</td>
-                  <td style="padding: 6px 0; font-weight: 800; color: #2F2921;">${lead.firstName} ${lead.lastName}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Adresse E-mail :</td>
-                  <td style="padding: 6px 0;"><a href="mailto:${lead.email}" style="color: #D36D53; font-weight: bold; text-decoration: none;">${lead.email}</a></td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Téléphone Mobile :</td>
-                  <td style="padding: 6px 0;"><a href="tel:${lead.phone}" style="color: #D36D53; font-weight: bold; text-decoration: none;">${lead.phone}</a></td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Créneau de rappel :</td>
-                  <td style="padding: 6px 0; font-weight: 600; color: #2F2921;">${timeSlotLabel}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Adresse complète :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${fullAddress}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Année de naissance :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${filters?.yearOfBirth || lead.birthYear || "Non spécifiée"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Tranche d'âge LAMal :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${ageCatLabel}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Accidents (SLA) :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${filters?.accident === false ? "Exclue (Sans accident)" : "Incluse (Avec accident)"}</td>
-                </tr>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+                ${renderHtmlRows(personalRows)}
               </table>
             </div>
 
-            <!-- Simulation Criteria -->
-            <div style="margin-bottom: 24px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 20px;">
-              <h3 style="color: #D36D53; font-size: 15px; margin-top: 0; margin-bottom: 14px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
-                ⚙️ 2. Situation & Critères de la Simulation
+            <div style="margin-bottom: 20px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
+                ⚙️ 2. Localisation, Situation Actuelle &amp; LAMal
               </h3>
-              <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366; width: 42%;">Canton de résidence :</td>
-                  <td style="padding: 6px 0; font-weight: 700; color: #2F2921;">${filters?.canton || "N/A"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">NPA / Localité :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${filters?.npa || "N/A"} ${filters?.commune || ""}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Caisse actuelle :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${filters?.currentCaisse || lead.currentCaisse || "Non renseignée"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Prime actuelle payée :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${currentPrem ? `CHF ${currentPrem.toFixed(2)} / mois` : "Non renseignée"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Franchise annuelle choisie :</td>
-                  <td style="padding: 6px 0; font-weight: 700; color: #D36D53;">CHF ${filters?.franchise || "300"}.- / an</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Modèle d'assurance :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${modelLabel}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Assurances complémentaires :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${suppInsurancesLabel}</td>
-                </tr>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+                ${renderHtmlRows(situationRows)}
               </table>
             </div>
 
-            <!-- Chosen Offer -->
+            <div style="margin-bottom: 20px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
+                🏥 3. Complémentaires (LCA), État de Santé &amp; Préférences
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+                ${renderHtmlRows(lcaAndPrefsRows)}
+              </table>
+            </div>
+
             <div style="background-color: #2F2921; color: #FFFFFF; border-radius: 12px; padding: 20px; text-align: center;">
-              <span style="font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #ECE1D4; font-weight: bold;">Caisse Maladie Sélectionnée</span>
-              <div style="font-size: 24px; font-weight: 900; color: #FFFFFF; margin: 6px 0;">${caisse?.name || "Non choisie / Simulation générale"}</div>
-              <div style="font-size: 32px; font-weight: 900; color: #D36D53; margin: 8px 0;">
-                ${computedPrem ? `CHF ${computedPrem.toFixed(2)}` : "A calculer"}<span style="font-size: 15px; font-weight: normal; color: #ECE1D4;"> / mois</span>
+              <span style="font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #ECE1D4; font-weight: bold;">Offre / Caisse Sélectionnée</span>
+              <div style="font-size: 22px; font-weight: 900; color: #FFFFFF; margin: 6px 0;">${escapeHtml(caisse?.name || "Simulation générale (aucune caisse spécifique cliquée)")}</div>
+              ${caisse?.realModelName ? `<div style="font-size: 13px; color: #ECE1D4; margin-bottom: 6px;">Modèle : ${escapeHtml(caisse.realModelName)}</div>` : ""}
+              <div style="font-size: 30px; font-weight: 900; color: #D36D53; margin: 8px 0;">
+                ${computedPrem ? `CHF ${computedPrem.toFixed(2)}` : "À calculer"}<span style="font-size: 14px; font-weight: normal; color: #ECE1D4;"> / mois (net -4.75 CHF)</span>
               </div>
+              ${rawGrossPrem ? `<div style="font-size: 12px; color: #ECE1D4;">Prime brute OFSP : CHF ${rawGrossPrem.toFixed(2)} / mois</div>` : ""}
               ${currentPrem && computedPrem && currentPrem > computedPrem ? `
                 <div style="background-color: rgba(211, 109, 83, 0.2); border: 1px solid #D36D53; border-radius: 8px; padding: 10px; margin-top: 12px; font-size: 13px; color: #FFF;">
-                  💰 <strong>Économie estimée :</strong> ${monthlySavingsStr} (${annualSavingsStr})
+                  💰 <strong>Économie estimée :</strong> ${escapeHtml(monthlySavingsStr)} (${escapeHtml(annualSavingsStr)})
                 </div>
-              ` : ''}
+              ` : ""}
             </div>
           </div>
 
           <div style="background-color: #2F2921; color: #ECE1D4; font-size: 12px; text-align: center; padding: 14px; border-top: 1px solid rgba(255,255,255,0.1);">
-            © FENY SA — Le Fennec Malin 🇨🇭 | Système Lead Automatique
+            © FENY SA — Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
           </div>
         </div>
       `;
 
-      // User confirmation HTML template
-      userConfirmationText = `Bonjour ${lead.firstName},\n\nNous avons bien reçu votre demande d'offre comparative d'Assurance Maladie (LAMal) auprès de ${caisse?.name || "nos caisses partenaires"}.\n\nUn conseiller Feny étudie votre dossier pour optimiser votre tarif.\n\nCordialement,\nL'équipe Le Fennec Malin`;
+      userConfirmationText = `Bonjour ${lead.firstName},\n\nNous avons bien reçu votre demande d'offre comparative d'Assurance Maladie (LAMal) auprès de ${caisse?.name || "nos caisses partenaires"}.\n\nRécapitulatif :\n- Canton / NPA : ${filters?.canton || "N/A"} (${npaDisplay})\n- Franchise : CHF ${filters?.franchise ?? "300"}.- / an\n- Modèle(s) : ${caisse?.realModelName || modelLabel}\n- Complémentaires : ${suppLevelLabel}\n\nUn conseiller Feny étudie votre dossier pour optimiser votre tarif.\n\nCordialement,\nL'équipe Le Fennec Malin`;
 
       userConfirmationHtml = `
         <div style="font-family: Arial, Helvetica, sans-serif; line-height: 1.6; color: #2F2921; max-width: 600px; border: 1px solid #ECE1D4; border-radius: 16px; overflow: hidden; margin: 0 auto; background-color: #FFFFFF; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
@@ -633,12 +785,11 @@ Prime mensuelle calculée : ${computedPrem ? `CHF ${computedPrem.toFixed(2)} / m
           </div>
 
           <div style="padding: 28px; background-color: #FCFAF8;">
-            <p style="font-size: 16px; color: #2F2921; margin-top: 0;">Bonjour <strong>${lead.firstName}</strong>,</p>
+            <p style="font-size: 16px; color: #2F2921; margin-top: 0;">Bonjour <strong>${safeFirstName}</strong>,</p>
             <p style="font-size: 14px; color: #4A4036; margin-bottom: 20px;">
-              Nous avons bien enregistré votre demande d'étude comparative d'assurance maladie pour <strong>${caisse?.name || "Assurance Maladie LAMal"}</strong>.
+              Nous avons bien enregistré votre demande d'étude comparative d'assurance maladie pour <strong>${escapeHtml(caisse?.name || "Assurance Maladie LAMal")}</strong>.
             </p>
 
-            <!-- Recap Box -->
             <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 20px; margin-bottom: 24px;">
               <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase;">
                 📋 Récapitulatif de vos critères
@@ -646,32 +797,35 @@ Prime mensuelle calculée : ${computedPrem ? `CHF ${computedPrem.toFixed(2)} / m
               <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #4A4036;">
                 <tr>
                   <td style="padding: 5px 0; font-weight: bold; width: 45%;">Caisse demandée :</td>
-                  <td style="padding: 5px 0; font-weight: 700; color: #2F2921;">${caisse?.name || "LAMal 2027"}</td>
+                  <td style="padding: 5px 0; font-weight: 700; color: #2F2921;">${escapeHtml(caisse?.name || "LAMal 2027")}</td>
                 </tr>
                 <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Prime calculée :</td>
+                  <td style="padding: 5px 0; font-weight: bold;">Prime nette calculée :</td>
                   <td style="padding: 5px 0; font-weight: 800; color: #D36D53;">${computedPrem ? `CHF ${computedPrem.toFixed(2)} / mois` : "Selon offre officielle"}</td>
                 </tr>
                 <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Canton & Commune :</td>
-                  <td style="padding: 5px 0;">${filters?.canton || "N/A"} ${filters?.commune ? `(${filters.commune})` : ""}</td>
+                  <td style="padding: 5px 0; font-weight: bold;">Canton &amp; NPA :</td>
+                  <td style="padding: 5px 0;">${escapeHtml(filters?.canton || "N/A")} — ${escapeHtml(npaDisplay)}</td>
                 </tr>
                 <tr>
                   <td style="padding: 5px 0; font-weight: bold;">Franchise annuelle :</td>
-                  <td style="padding: 5px 0;">CHF ${filters?.franchise || "300"}.- / an</td>
+                  <td style="padding: 5px 0;">CHF ${escapeHtml(filters?.franchise ?? "300")}.- / an</td>
                 </tr>
                 <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Modèle :</td>
-                  <td style="padding: 5px 0;">${modelLabel}</td>
+                  <td style="padding: 5px 0; font-weight: bold;">Modèle(s) :</td>
+                  <td style="padding: 5px 0;">${escapeHtml(caisse?.realModelName || modelLabel)}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 5px 0; font-weight: bold;">Complémentaires (LCA) :</td>
+                  <td style="padding: 5px 0;">${escapeHtml(suppLevelLabel)}</td>
                 </tr>
                 <tr>
                   <td style="padding: 5px 0; font-weight: bold;">Téléphone de contact :</td>
-                  <td style="padding: 5px 0;">${lead.phone}</td>
+                  <td style="padding: 5px 0;">${safePhone}</td>
                 </tr>
               </table>
             </div>
 
-            <!-- Next Steps -->
             <div style="background-color: #FFF3F0; border: 1px solid #FAD1C7; border-radius: 12px; padding: 18px; margin-bottom: 24px;">
               <h4 style="margin: 0 0 10px; color: #D36D53; font-size: 14px; text-transform: uppercase; font-weight: bold;">
                 🚀 Que va-t-il se passer maintenant ?
@@ -679,7 +833,7 @@ Prime mensuelle calculée : ${computedPrem ? `CHF ${computedPrem.toFixed(2)} / m
               <ul style="margin: 0; padding-left: 20px; font-size: 13px; color: #4A4036; line-height: 1.7;">
                 <li>Un conseiller accrédité vérifie vos réductions de prime cantonales et subventions.</li>
                 <li>Votre dossier d'offre officiel et personnalisé vous sera transmis par e-mail en format PDF.</li>
-                <li>Si souhaité, notre conseiller vous recontactera au <strong>${lead.phone}</strong> (${timeSlotLabel}) sans aucun engagement.</li>
+                <li>Si souhaité, notre conseiller vous recontactera au <strong>${safePhone}</strong> (${safeTimeSlot}) sans aucun engagement.</li>
               </ul>
             </div>
 
@@ -692,178 +846,255 @@ Prime mensuelle calculée : ${computedPrem ? `CHF ${computedPrem.toFixed(2)} / m
           </div>
 
           <div style="background-color: #2F2921; color: #ECE1D4; font-size: 11px; text-align: center; padding: 14px;">
-            © FENY SA — Comparateur neutre & certifié en Suisse
+            © FENY SA — Comparateur neutre &amp; certifié en Suisse
           </div>
         </div>
       `;
-
     } else {
       // 3rd Pillar (Prévoyance)
-      const isIndep = lead.profession === "independent" || filters?.employmentStatus === "independent";
-      const pillarLabel = (details?.pillarType || filters?.type) === "3b" ? "3b (Libre)" : "3a (Lié Déductible)";
-      const monthlyAmt = details?.monthlyAmount ? Number(details.monthlyAmount) : null;
-      const annualAmt = monthlyAmt ? monthlyAmt * 12 : null;
-      const dur = details?.duration || filters?.duration ? Number(details?.duration || filters?.duration) : null;
+      const empStatus = filters?.employmentStatus || lead.profession || "salaried";
+      const empStatusLabel =
+        empStatus === "independent" ? "Indépendant(e)" :
+        empStatus === "unemployed" ? "Sans activité lucrative / En transition" : "Salarié(e)";
+
+      const pillarTypeRaw = details?.pillarType || filters?.type || "3a";
+      const pillarTypeMap: Record<string, string> = {
+        "3a": "Pilier 3a (Lié déductible)",
+        "3b": "Pilier 3b (Libre)",
+        deces: "Assurance décès pure",
+        mixte: "Assurance vie mixte (3a/3b)",
+        "dont-know": "À définir avec conseiller",
+        all: "Tous types (3a & 3b)"
+      };
+      const pillarLabel = pillarTypeMap[pillarTypeRaw] || `Pilier ${pillarTypeRaw}`;
+
+      const birthDateRaw = filters?.birthDate || lead.birthDate;
+      const computedAge = computeAgeFromBirthDate(birthDateRaw);
+      const finalAge = computedAge ?? (filters?.age || lead.age || null);
+      const birthDisplay = birthDateRaw
+        ? `${formatDateCH(birthDateRaw)}${finalAge !== null ? ` (${finalAge} ans)` : ""}`
+        : (finalAge !== null ? `${finalAge} ans` : "Non renseignée");
+
+      const genderLabel =
+        filters?.gender === "M" ? "Homme" :
+        filters?.gender === "F" ? "Femme" :
+        filters?.gender === "none" ? "Non précisé" : "Non renseigné";
+
+      const incomeVal = filters?.annualIncome ?? filters?.grossIncome ?? filters?.income;
+      const incomeDisplay = incomeVal ? `CHF ${Number(incomeVal).toLocaleString("fr-CH")}.- / an` : "Non renseigné";
+
+      const savingFreq = filters?.savingFrequency === "yearly" ? "Annuelle" : "Mensuelle";
+      const rawSavingAmt = details?.monthlyAmount ?? filters?.savingAmount;
+      const monthlyAmt = rawSavingAmt ? Number(rawSavingAmt) : null;
+      const annualAmt = details?.annualAmount ? Number(details.annualAmount) : (monthlyAmt ? (filters?.savingFrequency === "yearly" ? monthlyAmt : monthlyAmt * 12) : null);
+      const dur = details?.duration ?? filters?.investmentHorizon ?? filters?.duration;
+      const durNum = dur ? Number(dur) : null;
+
+      const productTypeMap: Record<string, string> = {
+        "pure-savings": "Épargne pure (Taux garanti / Compte)",
+        "equity-savings": "Épargne liée à des fonds / titres",
+        "life-insurance": "Assurance-vie avec couverture de risque",
+        mixed: "Solution mixte (Garantie + Fonds)"
+      };
+      const commitmentMap: Record<string, string> = {
+        fixed: "Prime fixe (Assurance)",
+        flexible: "Versements flexibles (Banque / Fintech)",
+        both: "Comparaison des deux (Fixe & Flexible)"
+      };
+      const riskMap: Record<string, string> = {
+        prudent: "Prudent (Sécurité / Garantie de capital)",
+        balanced: "Équilibré (Modéré)",
+        dynamic: "Dynamique (Croissance)",
+        offensive: "Offensif (Performance long terme)"
+      };
+      const reactionMap: Record<string, string> = {
+        sell: "Sécuriser / Vendre",
+        hold: "Conserver sans paniquer",
+        "buy-more": "Renforcer les versements",
+        panic: "Inquiet(ète) — préfère la stabilité"
+      };
+      const withdrawalReasonMap: Record<string, string> = {
+        property: "Achat immobilier (EPL)",
+        independent: "Passage à l'activité indépendante",
+        "leave-switzerland": "Départ définitif de Suisse",
+        none: "Aucun retrait anticipé prévu (jusqu'à la retraite)"
+      };
+      const withdrawalHorizonMap: Record<string, string> = {
+        "under-5": "Moins de 5 ans",
+        "5-10": "Dans 5 à 10 ans",
+        "over-10": "Dans plus de 10 ans",
+        none: "Aucun"
+      };
+      const priorityMap: Record<string, string> = {
+        "tax-saving": "Économie d'impôts maximale",
+        "high-yield": "Rendement maximal",
+        "low-premium": "Prime / frais les plus bas",
+        guaranteed: "Sécurité & capital garanti",
+        fees: "Frais minimaux",
+        yield: "Performance / Rendement",
+        flexibility: "Flexibilité des versements",
+        security: "Sécurité du capital",
+        coverage: "Couverture décès / invalidité"
+      };
+
       const taxSavingsYr = assureur?.taxSavingsPerYear ? Number(assureur.taxSavingsPerYear) : null;
-      const totalTaxSavings = taxSavingsYr && dur ? taxSavingsYr * dur : null;
+      const totalTaxSavings = taxSavingsYr && durNum ? taxSavingsYr * durNum : null;
 
-      const objLabel = 
-        filters?.objective === "fiscal" ? "Réduction d'impôts" :
-        filters?.objective === "epargne" ? "Constituer un capital" :
-        filters?.objective === "protection" ? "Protection de la famille" : "Préparation retraite";
+      const lifePersonalRows: Array<[string, string, boolean?]> = [
+        ["Prénom & Nom", `${lead.firstName} ${lead.lastName}`, true],
+        ["Adresse E-mail", lead.email, true],
+        ["Téléphone Mobile", lead.phone, true],
+        ["Créneau de rappel", timeSlotLabel],
+        ["Date de naissance / Âge", birthDisplay],
+        ["Genre", genderLabel],
+        ["Canton de résidence", filters?.canton || "Non renseigné", true],
+        ["Statut professionnel", empStatusLabel, true],
+        ["Affilié(e) 2ème pilier (LPP)", formatBoolFr(filters?.hasSecondPillar)],
+        ["Revenu annuel brut", incomeDisplay],
+        ["Langue / Consentement nLPD", `${langLabel} — ${details?.consentAccepted === false ? "Non confirmé" : "Accepté (nLPD)"}`]
+      ];
 
-      const riskLabel = 
-        filters?.riskProfile === "prudent" ? "Prudent (Garantie de capital)" :
-        filters?.riskProfile === "dynamique" ? "Dynamique (Fonds de placement)" : "Équilibré";
+      const lifeProductRows: Array<[string, string, boolean?]> = [
+        ["Type de prévoyance", pillarLabel, true],
+        ["Profil utilisateur", filters?.profile || "Non spécifié"],
+        ["Type de produit souhaité", productTypeMap[filters?.productType] || "Non spécifié"],
+        ["Part en actions souhaitée", filters?.equityPart || "Non spécifiée"],
+        ["Couverture décès souhaitée", formatBoolFr(filters?.deathCoverageNeeded)],
+        ["Capital décès souhaité", filters?.deathCoverageNeeded && filters?.deathCoverageAmount ? `CHF ${Number(filters.deathCoverageAmount).toLocaleString("fr-CH")}.-` : "Non applicable / Non précisé"],
+        ["Couverture incapacité / invalidité", filters?.disabilityCoverageNeeded === "rente" || filters?.disabilityCoverageNeeded === "monthly-pension" ? "Rente mensuelle" : filters?.disabilityCoverageNeeded === "capital" ? "Capital" : "Aucune"],
+        ["Rente invalidité souhaitée", filters?.disabilityPensionAmount ? `CHF ${Number(filters.disabilityPensionAmount).toLocaleString("fr-CH")}.- / mois` : "Non spécifiée"],
+        ["Libération du paiement des primes", formatBoolFr(filters?.premiumExemptionNeeded)],
+        ["Personnes à charge / Famille", formatBoolFr(filters?.hasDependents)]
+      ];
 
-      subject = `${isVerified ? "✅ [LEAD VÉRIFIÉ]" : "💎 [NOUVEAU LEAD]"} Prévoyance (3ème Pilier) - ${lead.firstName} ${lead.lastName}`;
+      const lifeSavingsRows: Array<[string, string, boolean?]> = [
+        ["Épargne mensuelle", monthlyAmt ? `CHF ${monthlyAmt}.- / mois` : "N/A", true],
+        ["Épargne annuelle estimée", annualAmt ? `CHF ${annualAmt}.- / an` : "N/A"],
+        ["Fréquence de versement", savingFreq],
+        ["Type d'engagement", commitmentMap[filters?.commitmentPreference] || "Non spécifié"],
+        ["Horizon / Durée du contrat", durNum ? `${durNum} ans` : "N/A", true],
+        ["Profil de risque", riskMap[filters?.riskTolerance || filters?.riskProfile] || "Non spécifié"],
+        ["Réaction en cas de baisse boursière", reactionMap[filters?.reactionToDrop] || "Non spécifiée"],
+        ["Préférence investissements ESG", formatBoolFr(filters?.prefersEsg, "Oui (Durable / ESG)", "Non / Indifférent")],
+        ["Projet de retrait anticipé", withdrawalReasonMap[filters?.earlyWithdrawalReason] || "Aucun"],
+        ["Horizon de retrait anticipé", withdrawalHorizonMap[filters?.earlyWithdrawalHorizon] || "Non applicable"]
+      ];
+
+      const lifeExistingRows: Array<[string, string, boolean?]> = [
+        ["3ème pilier déjà existant", formatBoolFr(filters?.hasExistingThirdPillar)],
+        ["Prestataire actuel", filters?.existingInsurer || details?.currentPillar || filters?.currentPillar || "Aucun"],
+        ["Avoir déjà accumulé", filters?.existingAmount ? `CHF ${Number(filters.existingAmount).toLocaleString("fr-CH")}.-` : "CHF 0.- / Non précisé"],
+        ["Démarche souhaitée", filters?.transferType === "transfer" ? "Transfert / Rachat d'un contrat existant" : filters?.transferType === "new" ? "Nouveau contrat complémentaire" : "Non précisée"],
+        ["Objectif principal", priorityMap[filters?.priority || filters?.objective] || "Non précisé"],
+        ["Priorité #1", priorityMap[filters?.priorityRank1] || "Non précisée"],
+        ["Priorité #2", priorityMap[filters?.priorityRank2] || "Non précisée"]
+      ];
+
+      const lifeOfferRows: Array<[string, string]> = [
+        ["Compagnie sélectionnée", assureur?.name || "Simulation générale (aucune compagnie spécifique cliquée)"],
+        ["Score comparateur", assureur?.score ? `${assureur.score} / 100` : "N/A"],
+        ["Capital projeté à terme", assureur?.expectedSum ? `CHF ${Number(assureur.expectedSum).toLocaleString("fr-CH")}.-` : "N/A"],
+        ["Capital garanti", assureur?.guaranteedSum ? `CHF ${Number(assureur.guaranteedSum).toLocaleString("fr-CH")}.-` : "N/A"],
+        ["Total capital investi", assureur?.totalInvested ? `CHF ${Number(assureur.totalInvested).toLocaleString("fr-CH")}.-` : "N/A"],
+        ["Gain fiscal annuel estimé", taxSavingsYr ? `CHF ${taxSavingsYr.toLocaleString("fr-CH")}.- / an` : "N/A"],
+        ["Gain fiscal total estimé", totalTaxSavings ? `CHF ${totalTaxSavings.toLocaleString("fr-CH")}.- sur ${durNum} ans` : "N/A"]
+      ];
+
+      subject = sanitizeHeader(`${isPreVerify ? "⏳ [PRÉ-VÉRIF]" : isVerified ? "✅ [LEAD VÉRIFIÉ]" : "💎 [NOUVEAU LEAD]"} Prévoyance (3ème Pilier) - ${lead.firstName} ${lead.lastName}`);
 
       textBody = `
-=== DEMANDE D'ÉTUDE PRÉVOYANCE (3e PILIER) ===
-Status: ${isVerified ? "VÉRIFIÉ PAR CODE E-MAIL" : "En cours"}
+=== RAPPORT COMPLET PRÉVOYANCE (3e PILIER) ===
+Statut : ${leadStatusLabel}
+Type d'événement : ${type || "life_pension"}
 
---- 1. INFORMATIONS ET COORDONNÉES DU PROSPECT ---
-Nom complet : ${lead.firstName} ${lead.lastName}
-E-mail : ${lead.email}
-Téléphone : ${lead.phone}
-Créneau de rappel : ${timeSlotLabel}
-Statut professionnel : ${isIndep ? "Indépendant (Sans 2e pilier)" : "Salarié (Affilié LPP)"}
-Âge : ${filters?.age || lead.age || "N/A"} ans
-Canton : ${filters?.canton || "N/A"}
-Revenu annuel brut : ${filters?.grossIncome || filters?.income ? `CHF ${Number(filters.grossIncome || filters.income).toLocaleString()}.- / an` : "Non renseigné"}
+--- 1. COORDONNÉES & PROFIL PERSONNEL ---
+${renderTextRows(lifePersonalRows.map(([k, v]) => [k, v]))}
 
---- 2. DÉTAILS DU CONTRAT & SIMULATION ---
-Type de Pilier : Pilier ${pillarLabel}
-Épargne mensuelle : ${monthlyAmt ? `CHF ${monthlyAmt}.- / mois` : "N/A"}
-Épargne annuelle : ${annualAmt ? `CHF ${annualAmt}.- / an` : "N/A"}
-Durée du contrat : ${dur ? `${dur} ans` : "N/A"}
-3ème pilier actuel : ${details?.currentPillar || filters?.currentPillar || "Aucun"}
-Objectif principal : ${objLabel}
-Profil de risque / Stratégie : ${riskLabel}
+--- 2. PRODUIT & COUVERTURES RISQUES ---
+${renderTextRows(lifeProductRows.map(([k, v]) => [k, v]))}
 
---- 3. OFFRE ET COMPAGNIE SÉLECTIONNÉE ---
-Compagnie choisie : ${assureur?.name || "N/A"}
-Capital projeté à terme : ${assureur?.expectedSum ? `CHF ${Number(assureur.expectedSum).toLocaleString()}.-` : "N/A"}
-Gain fiscal annuel estimé : ${taxSavingsYr ? `CHF ${taxSavingsYr.toLocaleString()}.- / an` : "N/A"}
-Gain fiscal total estimé : ${totalTaxSavings ? `CHF ${totalTaxSavings.toLocaleString()}.- sur ${dur} ans` : "N/A"}
-      `;
+--- 3. CAPACITÉ D'ÉPARGNE, RISQUE & RETRAIT ---
+${renderTextRows(lifeSavingsRows.map(([k, v]) => [k, v]))}
+
+--- 4. SITUATION EXISTANTE & PRIORITÉS ---
+${renderTextRows(lifeExistingRows.map(([k, v]) => [k, v]))}
+
+--- 5. OFFRE & COMPAGNIE SÉLECTIONNÉE ---
+${renderTextRows(lifeOfferRows)}
+      `.trim();
 
       htmlBody = `
-        <div style="font-family: Arial, Helvetica, sans-serif; line-height: 1.6; color: #2F2921; max-width: 650px; border: 1px solid #ECE1D4; border-radius: 16px; overflow: hidden; margin: 0 auto; background-color: #FFFFFF; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
-          <!-- Header Banner -->
+        <div style="font-family: Arial, Helvetica, sans-serif; line-height: 1.55; color: #2F2921; max-width: 680px; border: 1px solid #ECE1D4; border-radius: 16px; overflow: hidden; margin: 0 auto; background-color: #FFFFFF; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
           <div style="background-color: #2F2921; color: #FFFFFF; padding: 24px; text-align: center; border-bottom: 4px solid #D36D53;">
             <div style="margin-bottom: 10px;">
               <img src="${logoImgSrc}" alt="Le Fennec Malin" style="width: 68px; height: 68px; border-radius: 50%; object-fit: cover; border: 3px solid #D36D53; display: inline-block; vertical-align: middle;" />
             </div>
             <h1 style="margin: 0; font-size: 22px; font-weight: 800; letter-spacing: 1px; color: #FFFFFF;">LE FENNEC MALIN 🇨🇭</h1>
             <p style="margin: 6px 0 0; font-size: 13px; color: #ECE1D4; font-weight: 500;">
-              ${isVerified ? "✅ LEAD VÉRIFIÉ — Prévoyance 3ème Pilier" : "💎 NOUVELLE DEMANDE — Prévoyance 3ème Pilier"}
+              ${escapeHtml(leadStatusLabel)} — Prévoyance 3ème Pilier
             </p>
           </div>
 
-          <div style="padding: 28px; background-color: #FCFAF8;">
-            <!-- Prospect Details -->
-            <div style="margin-bottom: 24px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 20px;">
-              <h3 style="color: #D36D53; font-size: 15px; margin-top: 0; margin-bottom: 14px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
-                👤 1. Coordonnées du Prospect
+          <div style="padding: 24px; background-color: #FCFAF8;">
+            <div style="margin-bottom: 20px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
+                👤 1. Coordonnées &amp; Profil Personnel
               </h3>
-              <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366; width: 42%;">Prénom & Nom :</td>
-                  <td style="padding: 6px 0; font-weight: 800; color: #2F2921;">${lead.firstName} ${lead.lastName}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Adresse E-mail :</td>
-                  <td style="padding: 6px 0;"><a href="mailto:${lead.email}" style="color: #D36D53; font-weight: bold; text-decoration: none;">${lead.email}</a></td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Téléphone Mobile :</td>
-                  <td style="padding: 6px 0;"><a href="tel:${lead.phone}" style="color: #D36D53; font-weight: bold; text-decoration: none;">${lead.phone}</a></td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Créneau de rappel :</td>
-                  <td style="padding: 6px 0; font-weight: 600; color: #2F2921;">${timeSlotLabel}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Statut professionnel :</td>
-                  <td style="padding: 6px 0; font-weight: 700; color: #2F2921;">${isIndep ? "Indépendant (Sans 2e pilier)" : "Salarié (Affilié LPP)"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Âge :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${filters?.age || lead.age || "N/A"} ans</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Canton de résidence :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${filters?.canton || "N/A"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Revenu annuel brut :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${filters?.grossIncome || filters?.income ? `CHF ${Number(filters.grossIncome || filters.income).toLocaleString()}.- / an` : "Non renseigné"}</td>
-                </tr>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+                ${renderHtmlRows(lifePersonalRows)}
               </table>
             </div>
 
-            <!-- Contract & Simulation Details -->
-            <div style="margin-bottom: 24px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 20px;">
-              <h3 style="color: #D36D53; font-size: 15px; margin-top: 0; margin-bottom: 14px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
-                ⚙️ 2. Détails du Contrat & Préférences
+            <div style="margin-bottom: 20px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
+                🛡️ 2. Produit &amp; Couvertures Risques
               </h3>
-              <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366; width: 42%;">Type de Pilier :</td>
-                  <td style="padding: 6px 0; font-weight: 700; color: #2F2921;">Pilier ${pillarLabel}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Épargne mensuelle :</td>
-                  <td style="padding: 6px 0; font-weight: 700; color: #D36D53;">${monthlyAmt ? `CHF ${monthlyAmt}.- / mois` : "N/A"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Épargne annuelle :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${annualAmt ? `CHF ${annualAmt}.- / an` : "N/A"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Durée du placement :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${dur ? `${dur} ans` : "N/A"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">3ème pilier actuel :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${details?.currentPillar || filters?.currentPillar || "Aucun"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Objectif principal :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${objLabel}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 6px 0; font-weight: bold; color: #7F7366;">Profil de risque :</td>
-                  <td style="padding: 6px 0; color: #2F2921;">${riskLabel}</td>
-                </tr>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+                ${renderHtmlRows(lifeProductRows)}
               </table>
             </div>
 
-            <!-- Chosen Company & Tax Gains -->
+            <div style="margin-bottom: 20px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
+                📈 3. Épargne, Profil de Risque &amp; Retrait Anticipé
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+                ${renderHtmlRows(lifeSavingsRows)}
+              </table>
+            </div>
+
+            <div style="margin-bottom: 20px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
+                ⚙️ 4. Situation Existante &amp; Priorités
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+                ${renderHtmlRows(lifeExistingRows)}
+              </table>
+            </div>
+
             <div style="background-color: #2F2921; color: #FFFFFF; border-radius: 12px; padding: 20px; text-align: center;">
               <span style="font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #ECE1D4; font-weight: bold;">Compagnie Sélectionnée</span>
-              <div style="font-size: 24px; font-weight: 900; color: #FFFFFF; margin: 6px 0;">${assureur?.name || "Solution Optimisée 3e Pilier"}</div>
+              <div style="font-size: 22px; font-weight: 900; color: #FFFFFF; margin: 6px 0;">${escapeHtml(assureur?.name || "Solution Optimisée 3e Pilier")}</div>
               <div style="font-size: 28px; font-weight: 900; color: #D36D53; margin: 8px 0;">
-                ${assureur?.expectedSum ? `CHF ${Number(assureur.expectedSum).toLocaleString()}.-` : "N/A"}<span style="font-size: 14px; font-weight: normal; color: #ECE1D4;"> de capital projeté</span>
+                ${assureur?.expectedSum ? `CHF ${Number(assureur.expectedSum).toLocaleString("fr-CH")}.-` : "À calculer"}<span style="font-size: 14px; font-weight: normal; color: #ECE1D4;"> de capital projeté</span>
               </div>
+              ${assureur?.guaranteedSum ? `<div style="font-size: 12px; color: #ECE1D4;">Capital garanti : CHF ${Number(assureur.guaranteedSum).toLocaleString("fr-CH")}.-</div>` : ""}
               ${taxSavingsYr ? `
                 <div style="background-color: rgba(19, 115, 51, 0.3); border: 1px solid #137333; border-radius: 8px; padding: 12px; margin-top: 12px; font-size: 13px; color: #E6F4EA;">
-                  🍃 <strong>Économie d'impôts :</strong> CHF ${taxSavingsYr.toLocaleString()}.- / an
-                  ${totalTaxSavings ? `(soit <strong>CHF ${totalTaxSavings.toLocaleString()}.-</strong> au terme)` : ''}
+                  🍃 <strong>Économie d'impôts :</strong> CHF ${taxSavingsYr.toLocaleString("fr-CH")}.- / an
+                  ${totalTaxSavings ? `(soit <strong>CHF ${totalTaxSavings.toLocaleString("fr-CH")}.-</strong> sur ${durNum} ans)` : ""}
                 </div>
-              ` : ''}
+              ` : ""}
             </div>
           </div>
 
           <div style="background-color: #2F2921; color: #ECE1D4; font-size: 12px; text-align: center; padding: 14px; border-top: 1px solid rgba(255,255,255,0.1);">
-            © FENY SA — Le Fennec Malin 🇨🇭 | Système Lead Automatique
+            © FENY SA — Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
           </div>
         </div>
       `;
 
-      // User confirmation HTML template
-      userConfirmationText = `Bonjour ${lead.firstName},\n\nNous avons bien reçu votre demande d'étude de Prévoyance (3ème Pilier) pour ${assureur?.name || "votre 3e pilier"}.\n\nUn conseiller spécialisé étudie vos données afin d'optimiser vos déductions fiscales.\n\nCordialement,\nL'équipe Le Fennec Malin`;
+      userConfirmationText = `Bonjour ${lead.firstName},\n\nNous avons bien reçu votre demande d'étude de Prévoyance (3ème Pilier) pour ${assureur?.name || "votre 3e pilier"}.\n\nRécapitulatif :\n- Type : ${pillarLabel}\n- Épargne : ${monthlyAmt ? `CHF ${monthlyAmt}.- / mois` : "Selon contrat"}\n- Durée : ${durNum ? `${durNum} ans` : "Jusqu'à la retraite"}\n- Canton : ${filters?.canton || "Suisse"}\n\nUn conseiller spécialisé étudie vos données afin d'optimiser vos déductions fiscales.\n\nCordialement,\nL'équipe Le Fennec Malin`;
 
       userConfirmationHtml = `
         <div style="font-family: Arial, Helvetica, sans-serif; line-height: 1.6; color: #2F2921; max-width: 600px; border: 1px solid #ECE1D4; border-radius: 16px; overflow: hidden; margin: 0 auto; background-color: #FFFFFF; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
@@ -876,12 +1107,11 @@ Gain fiscal total estimé : ${totalTaxSavings ? `CHF ${totalTaxSavings.toLocaleS
           </div>
 
           <div style="padding: 28px; background-color: #FCFAF8;">
-            <p style="font-size: 16px; color: #2F2921; margin-top: 0;">Bonjour <strong>${lead.firstName}</strong>,</p>
+            <p style="font-size: 16px; color: #2F2921; margin-top: 0;">Bonjour <strong>${safeFirstName}</strong>,</p>
             <p style="font-size: 14px; color: #4A4036; margin-bottom: 20px;">
-              Nous avons bien enregistré votre demande de simulation et d'optimisation fiscale pour votre <strong>3ème Pilier (${pillarLabel})</strong> auprès de <strong>${assureur?.name || "nos partenaires prévoyance"}</strong>.
+              Nous avons bien enregistré votre demande de simulation et d'optimisation fiscale pour votre <strong>${escapeHtml(pillarLabel)}</strong> auprès de <strong>${escapeHtml(assureur?.name || "nos partenaires prévoyance")}</strong>.
             </p>
 
-            <!-- Recap Box -->
             <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 20px; margin-bottom: 24px;">
               <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase;">
                 📋 Récapitulatif de votre projet
@@ -889,7 +1119,7 @@ Gain fiscal total estimé : ${totalTaxSavings ? `CHF ${totalTaxSavings.toLocaleS
               <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #4A4036;">
                 <tr>
                   <td style="padding: 5px 0; font-weight: bold; width: 45%;">Compagnie sélectionnée :</td>
-                  <td style="padding: 5px 0; font-weight: 700; color: #2F2921;">${assureur?.name || "3e Pilier Suisse"}</td>
+                  <td style="padding: 5px 0; font-weight: 700; color: #2F2921;">${escapeHtml(assureur?.name || "3e Pilier Suisse")}</td>
                 </tr>
                 <tr>
                   <td style="padding: 5px 0; font-weight: bold;">Épargne mensuelle :</td>
@@ -897,28 +1127,31 @@ Gain fiscal total estimé : ${totalTaxSavings ? `CHF ${totalTaxSavings.toLocaleS
                 </tr>
                 <tr>
                   <td style="padding: 5px 0; font-weight: bold;">Gain fiscal estimé :</td>
-                  <td style="padding: 5px 0; font-weight: 700; color: #137333;">${taxSavingsYr ? `CHF ${taxSavingsYr.toLocaleString()}.- / an` : "Optimisé"}</td>
+                  <td style="padding: 5px 0; font-weight: 700; color: #137333;">${taxSavingsYr ? `CHF ${taxSavingsYr.toLocaleString("fr-CH")}.- / an` : "Optimisé"}</td>
                 </tr>
                 <tr>
                   <td style="padding: 5px 0; font-weight: bold;">Durée prévue :</td>
-                  <td style="padding: 5px 0;">${dur ? `${dur} ans` : "Jusqu'à la retraite"}</td>
+                  <td style="padding: 5px 0;">${durNum ? `${durNum} ans` : "Jusqu'à la retraite"}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 5px 0; font-weight: bold;">Canton :</td>
+                  <td style="padding: 5px 0;">${escapeHtml(filters?.canton || "Suisse")}</td>
                 </tr>
                 <tr>
                   <td style="padding: 5px 0; font-weight: bold;">Téléphone de contact :</td>
-                  <td style="padding: 5px 0;">${lead.phone}</td>
+                  <td style="padding: 5px 0;">${safePhone}</td>
                 </tr>
               </table>
             </div>
 
-            <!-- Next Steps -->
             <div style="background-color: #FFF3F0; border: 1px solid #FAD1C7; border-radius: 12px; padding: 18px; margin-bottom: 24px;">
               <h4 style="margin: 0 0 10px; color: #D36D53; font-size: 14px; text-transform: uppercase; font-weight: bold;">
                 🚀 Prochaines étapes :
               </h4>
               <ul style="margin: 0; padding-left: 20px; font-size: 13px; color: #4A4036; line-height: 1.7;">
-                <li>Un expert certifié en prévoyance suisse calcule votre déduction fiscale maximale selon votre canton (${filters?.canton || "Suisse"}).</li>
+                <li>Un expert certifié en prévoyance suisse calcule votre déduction fiscale maximale selon votre canton (${escapeHtml(filters?.canton || "Suisse")}).</li>
                 <li>Votre projet d'épargne complet avec tableaux d'amortissement vous sera envoyé par e-mail au format PDF.</li>
-                <li>Votre conseiller est disponible au <strong>${lead.phone}</strong> (${timeSlotLabel}) pour ajuster votre plan sans engagement.</li>
+                <li>Votre conseiller est disponible au <strong>${safePhone}</strong> (${safeTimeSlot}) pour ajuster votre plan sans engagement.</li>
               </ul>
             </div>
 
@@ -931,7 +1164,7 @@ Gain fiscal total estimé : ${totalTaxSavings ? `CHF ${totalTaxSavings.toLocaleS
           </div>
 
           <div style="background-color: #2F2921; color: #ECE1D4; font-size: 11px; text-align: center; padding: 14px;">
-            © FENY SA — Comparateur neutre de prévoyance & assurances
+            © FENY SA — Comparateur neutre de prévoyance &amp; assurances
           </div>
         </div>
       `;
@@ -955,11 +1188,11 @@ Gain fiscal total estimé : ${totalTaxSavings ? `CHF ${totalTaxSavings.toLocaleS
       attachments
     });
 
-    // 2. Send User Confirmation Email (if valid prospect email provided)
-    if (lead.email && lead.email.toLowerCase() !== recipientEmail.toLowerCase()) {
+    // 2. Send User Confirmation Email (if valid prospect email provided & not pre-verify step)
+    if (!isPreVerify && lead.email && lead.email.toLowerCase() !== recipientEmail.toLowerCase()) {
       await sendEmail({
         to: lead.email,
-        subject: `✅ Confirmation de votre demande — Le Fennec Malin`,
+        subject: sanitizeHeader(`✅ Confirmation de votre demande — Le Fennec Malin`),
         text: userConfirmationText,
         html: userConfirmationHtml,
         attachments

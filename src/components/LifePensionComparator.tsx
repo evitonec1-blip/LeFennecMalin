@@ -2432,6 +2432,34 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     setModalConsentAccepted(false);
   };
 
+  const buildLifeLeadPayload = (
+    type: string,
+    extra: Record<string, any> = {}
+  ) => {
+    const annualAmount = filters.savingFrequency === 'yearly' ? monthlyAmount : monthlyAmount * 12;
+    return {
+      type,
+      lead: { ...formData },
+      filters: {
+        ...filters,
+        savingAmount: monthlyAmount,
+        investmentHorizon: duration,
+      },
+      details: {
+        language,
+        monthlyAmount,
+        duration,
+        annualAmount,
+        pillarType: filters.type,
+        currentPillar: filters.hasExistingThirdPillar
+          ? (filters.existingInsurer || "Oui (Existant)")
+          : "Aucun",
+        consentAccepted: modalConsentAccepted || consentAccepted,
+      },
+      ...extra,
+    };
+  };
+
   const handleModalSendCode = async () => {
     if (!formData.firstName || !formData.lastName || !formData.email || !formData.phone) {
       setFormError(ui.errFillRequired);
@@ -2473,16 +2501,11 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
         setModalVerificationCodeInput('');
       }
 
-      // Log lead as modal pre-verify
+      // Log lead as modal pre-verify with all form fields
       fetch('/api/submit-lead', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          type: 'life_pension_modal_pre_verify', 
-          lead: formData, 
-          filters,
-          assureur: selectedAssureur
-        })
+        body: JSON.stringify(buildLifeLeadPayload('life_pension_modal_pre_verify', { assureur: selectedAssureur }))
       }).catch(() => {});
 
       setModalIsSendingCode(false);
@@ -2519,24 +2542,14 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
         return;
       }
 
-      // Submit verified lead
+      // Submit verified lead with complete form and filter data
       try {
         await fetch('/api/submit-lead', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({
-            type: 'life_pension',
-            lead: formData,
-            details: {
-              monthlyAmount,
-              duration,
-              pillarType: filters.type,
-              currentPillar: "Non spécifié"
-            },
-            assureur: selectedAssureur
-          })
+          body: JSON.stringify(buildLifeLeadPayload('life_pension', { assureur: selectedAssureur }))
         });
       } catch (err) {
         console.error("[SubmitError]", err);
@@ -3819,11 +3832,11 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                         setVerificationCodeInput('');
                                       }
 
-                                      // Log lead as pre-verify
+                                      // Log lead as pre-verify with complete form data
                                       fetch('/api/submit-lead', {
                                         method: 'POST',
                                         headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({ type: 'life_pre_verify', lead: formData, filters })
+                                        body: JSON.stringify(buildLifeLeadPayload('life_pre_verify'))
                                       }).catch(() => {});
 
                                       setIsSendingCode(false);
@@ -3933,11 +3946,11 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                         return;
                                       }
 
-                                      // Submit final lead log
+                                      // Submit final lead log with complete form data
                                       fetch('/api/submit-lead', {
                                         method: 'POST',
                                         headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({ type: 'life_verified', lead: formData, filters })
+                                        body: JSON.stringify(buildLifeLeadPayload('life_verified'))
                                       }).catch(() => {});
 
                                       setIsAnalyzing(true);
