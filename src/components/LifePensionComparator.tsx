@@ -2437,6 +2437,19 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     extra: Record<string, any> = {}
   ) => {
     const annualAmount = filters.savingFrequency === 'yearly' ? monthlyAmount : monthlyAmount * 12;
+    const maxAnnualDeduction = filters.hasSecondPillar ? currentCeilingSalaried : currentCeilingIndependent;
+    const bestResult = simulatedResults[0];
+    const totalTaxSavingsOverTerm = bestResult?.taxSavingsPerYear ? bestResult.taxSavingsPerYear * duration : 0;
+    const topOffers = simulatedResults.slice(0, 5).map((o) => ({
+      id: o.id,
+      name: o.name,
+      score: o.score,
+      expectedSum: o.expectedSum,
+      guaranteedSum: o.guaranteedSum,
+      totalInvested: o.totalInvested,
+      taxSavingsPerYear: o.taxSavingsPerYear,
+    }));
+
     return {
       type,
       lead: { ...formData },
@@ -2447,13 +2460,29 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
       },
       details: {
         language,
+        typedBirthDate,
+        calculatedAge: parsedBirthDateInfo?.age,
         monthlyAmount,
         duration,
         annualAmount,
+        offersTab,
+        maxAnnualDeduction,
+        totalTaxSavingsOverTerm,
         pillarType: filters.type,
         currentPillar: filters.hasExistingThirdPillar
           ? (filters.existingInsurer || "Oui (Existant)")
           : "Aucun",
+        bestAssureur: bestResult
+          ? {
+              name: bestResult.name,
+              score: bestResult.score,
+              expectedSum: bestResult.expectedSum,
+              guaranteedSum: bestResult.guaranteedSum,
+              totalInvested: bestResult.totalInvested,
+              taxSavingsPerYear: bestResult.taxSavingsPerYear,
+            }
+          : undefined,
+        topOffers,
         consentAccepted: modalConsentAccepted || consentAccepted,
       },
       ...extra,
@@ -3947,7 +3976,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                       }
 
                                       // Submit final lead log with complete form data
-                                      fetch('/api/submit-lead', {
+                                      await fetch('/api/submit-lead', {
                                         method: 'POST',
                                         headers: { 'Content-Type': 'application/json' },
                                         body: JSON.stringify(buildLifeLeadPayload('life_verified'))

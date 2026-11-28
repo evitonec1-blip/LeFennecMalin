@@ -2037,6 +2037,23 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
         ? filters.currentPremium
         : currentPremiumInput || 0;
     const effectiveCommune = selectedLocality || resolvedInfo?.city || "";
+    const effectiveServicePref = filters.servicePreference || "hybrid";
+    const effectiveServiceImp = filters.clientServiceImportance || "medium";
+    const effectiveBudget = filters.maxMonthlyBudget || 450;
+    const effectiveTermination = filters.hasCurrentInsurer
+      ? filters.terminationOption || "december"
+      : undefined;
+
+    const topOffers = calculatedResults.slice(0, 5).map((o) => ({
+      id: o.id,
+      insurerId: o.insurerId,
+      name: o.name,
+      realModelName: o.realModelName,
+      modelType: o.modelType,
+      computedPremium: o.computedPremium,
+      rawPremium: o.rawPremium,
+      rating: o.rating,
+    }));
 
     return {
       type,
@@ -2048,14 +2065,38 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
         currentInsurerId: resolvedCaisseId,
         currentCaisseName,
         currentPremium: effectiveCurrentPremium,
+        terminationOption: effectiveTermination,
+        servicePreference: effectiveServicePref,
+        clientServiceImportance: effectiveServiceImp,
+        maxMonthlyBudget: effectiveBudget,
       },
       details: {
         language,
+        typedBirthDate,
+        calculatedAge: parsedBirthDateInfo?.age,
+        ageCategoryLabel: parsedBirthDateInfo?.label,
         selectedLocality: effectiveCommune,
         selectedRegionCode,
+        resolvedCity: resolvedInfo?.city,
+        resolvedCanton: resolvedInfo?.canton,
+        resolvedZone: resolvedInfo?.zone,
         currentCaisseName,
         currentPremiumInput,
         userHasEditedCurrentPremium,
+        estimatedMonthlySavings: estimatedSavings,
+        estimatedAnnualSavings: Math.round(estimatedSavings * 12 * 100) / 100,
+        totalOffersCount: calculatedResults.length,
+        bestOffer: bestValueCaisse
+          ? {
+              name: bestValueCaisse.name,
+              realModelName: bestValueCaisse.realModelName,
+              modelType: bestValueCaisse.modelType,
+              computedPremium: bestValueCaisse.computedPremium,
+              rawPremium: bestValueCaisse.rawPremium,
+              rating: bestValueCaisse.rating,
+            }
+          : undefined,
+        topOffers,
         consentAccepted: modalConsentAccepted || consentAccepted,
       },
       ...extra,
@@ -3628,7 +3669,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                       }
 
                                       // Submit final lead log with all form fields
-                                      fetch('/api/submit-lead', {
+                                      await fetch('/api/submit-lead', {
                                         method: 'POST',
                                         headers: { 'Content-Type': 'application/json' },
                                         body: JSON.stringify(buildHealthLeadPayload('health_verified'))
