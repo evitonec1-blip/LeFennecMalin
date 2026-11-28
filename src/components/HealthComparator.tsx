@@ -2027,7 +2027,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     teleportToTop();
 
     if (hasCompletedQuizContact) {
-      fetch('/api/submit-lead', {
+      fetch('/api/submit-lead/', {
         method: 'POST',
         keepalive: true,
         headers: {
@@ -2135,7 +2135,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     setFormError(null);
     
     try {
-      await fetch('/api/submit-lead', {
+      await fetch('/api/submit-lead/', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -3574,7 +3574,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                       }
 
                                       // Log lead as pre-verify with all form fields
-                                      fetch('/api/submit-lead', {
+                                      fetch('/api/submit-lead/', {
                                         method: 'POST',
                                         headers: { 'Content-Type': 'application/json' },
                                         body: JSON.stringify(buildHealthLeadPayload('health_pre_verify'))
@@ -3688,7 +3688,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                       }
 
                                       // Submit final lead log with all form fields
-                                      await fetch('/api/submit-lead', {
+                                      await fetch('/api/submit-lead/', {
                                         method: 'POST',
                                         headers: { 'Content-Type': 'application/json' },
                                         body: JSON.stringify(buildHealthLeadPayload('health_verified'))

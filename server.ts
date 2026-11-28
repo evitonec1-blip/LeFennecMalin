@@ -133,6 +133,9 @@ interface SendEmailOptions {
   subject: string;
   text: string;
   html: string;
+  replyTo?: string;
+  bcc?: string | string[];
+  transporter?: nodemailer.Transporter | null;
   attachments?: Array<{
     filename: string;
     content: Buffer;
@@ -148,6 +151,74 @@ interface SendEmailResult {
   reason?: string;
 }
 
+function normalizeGmailBase(addr?: string): string | null {
+  if (!addr || typeof addr !== "string") return null;
+  const trimmed = addr.trim().toLowerCase();
+  const match = trimmed.match(/^([^@]+)@(gmail\.com|googlemail\.com)$/);
+  if (!match) return null;
+  const local = match[1].split("+")[0].replace(/\./g, "");
+  return `${local}@gmail.com`;
+}
+
+function buildGmailPlusAlias(addr: string, tag: string): string {
+  const atIdx = addr.indexOf("@");
+  if (atIdx === -1) return addr;
+  const local = addr.slice(0, atIdx).split("+")[0];
+  const domain = addr.slice(atIdx + 1);
+  return `${local}+${tag}@${domain}`;
+}
+
+function createSmtpTransporter(): { transporter: nodemailer.Transporter; smtpUser: string; isGmail: boolean } | null {
+  const smtpHost = process.env.SMTP_HOST;
+  const smtpPort = process.env.SMTP_PORT;
+  const smtpUser = process.env.SMTP_USER;
+  const smtpPass = process.env.SMTP_PASS;
+  const inferredGmail = !smtpHost && !process.env.SMTP_SERVICE && !!smtpUser?.toLowerCase().includes("@gmail.com");
+
+  if (!smtpUser || !smtpPass || (!smtpHost && !process.env.SMTP_SERVICE && !inferredGmail)) {
+    return null;
+  }
+
+  const portNum = parseInt(smtpPort || "587", 10);
+  const isSecure = process.env.SMTP_SECURE === "true" || portNum === 465;
+  const isGmail = Boolean(
+    process.env.SMTP_SERVICE?.toLowerCase() === "gmail" ||
+    inferredGmail ||
+    smtpHost?.toLowerCase().includes("gmail.com")
+  );
+
+  const transportOptions: any = {
+    connectionTimeout: 8000,
+    greetingTimeout: 8000,
+    socketTimeout: 10000,
+    auth: {
+      user: smtpUser,
+      pass: smtpPass
+    }
+  };
+
+  if (process.env.SMTP_SERVICE) {
+    transportOptions.service = process.env.SMTP_SERVICE;
+  } else if (isGmail) {
+    transportOptions.service = "gmail";
+  } else {
+    transportOptions.host = smtpHost;
+    transportOptions.port = portNum;
+    transportOptions.secure = isSecure;
+    if (!isSecure) {
+      transportOptions.tls = {
+        rejectUnauthorized: false
+      };
+    }
+  }
+
+  return {
+    transporter: nodemailer.createTransport(transportOptions),
+    smtpUser,
+    isGmail
+  };
+}
+
 async function sendEmail(options: SendEmailOptions): Promise<SendEmailResult> {
   let resendFailure: SendEmailResult | null = null;
 
@@ -158,19 +229,23 @@ async function sendEmail(options: SendEmailOptions): Promise<SendEmailResult> {
       const fromAddr = process.env.RESEND_FROM || process.env.SMTP_FROM || "Le Fennec Malin <contact@lefennecmalin.ch>";
       // Resend HTTP payload without inline buffer attachments: replace cid:fenneclogo with public URL
       const resendHtml = options.html.replace(/cid:fenneclogo/g, "https://www.lefennecmalin.ch/fennec-logo.jpg");
+      const resendPayload: Record<string, any> = {
+        from: fromAddr,
+        to: [options.to],
+        subject: options.subject,
+        text: options.text,
+        html: resendHtml
+      };
+      if (options.replyTo) resendPayload.reply_to = options.replyTo;
+      if (options.bcc) resendPayload.bcc = Array.isArray(options.bcc) ? options.bcc : [options.bcc];
+
       const res = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
           "Authorization": `Bearer ${resendApiKey}`,
           "Content-Type": "application/json"
         },
-        body: JSON.stringify({
-          from: fromAddr,
-          to: [options.to],
-          subject: options.subject,
-          text: options.text,
-          html: resendHtml
-        })
+        body: JSON.stringify(resendPayload)
       });
       if (res.ok) {
         return { sent: true, provider: "resend" };
@@ -186,56 +261,60 @@ async function sendEmail(options: SendEmailOptions): Promise<SendEmailResult> {
   }
 
   // 2. SMTP Transport via Nodemailer (also acts as fallback if Resend fails and SMTP is configured)
-  const smtpHost = process.env.SMTP_HOST;
-  const smtpPort = process.env.SMTP_PORT;
-  const smtpUser = process.env.SMTP_USER;
-  const smtpPass = process.env.SMTP_PASS;
-  const inferredGmail = !smtpHost && !process.env.SMTP_SERVICE && smtpUser?.toLowerCase().includes("@gmail.com");
+  const smtpUserEnv = process.env.SMTP_USER || "";
+  const created = options.transporter ? null : createSmtpTransporter();
+  const activeTransporter = options.transporter || created?.transporter || null;
 
-  if (smtpUser && smtpPass && (smtpHost || process.env.SMTP_SERVICE || inferredGmail)) {
+  if (activeTransporter && smtpUserEnv) {
     try {
-      const portNum = parseInt(smtpPort || "587", 10);
-      const isSecure = process.env.SMTP_SECURE === "true" || portNum === 465;
+      const isSelfGmailSend =
+        normalizeGmailBase(options.to) !== null &&
+        normalizeGmailBase(options.to) === normalizeGmailBase(smtpUserEnv);
 
-      const transportOptions: any = {
-        connectionTimeout: 8000,
-        greetingTimeout: 8000,
-        socketTimeout: 10000,
-        auth: {
-          user: smtpUser,
-          pass: smtpPass
-        }
-      };
+      let fromAddr = process.env.SMTP_FROM || `"Le Fennec Malin" <${smtpUserEnv}>`;
+      let toAddr = options.to;
+      const bccSet = new Set<string>(
+        Array.isArray(options.bcc) ? options.bcc : options.bcc ? [options.bcc] : []
+      );
 
-      if (process.env.SMTP_SERVICE) {
-        transportOptions.service = process.env.SMTP_SERVICE;
-      } else if (inferredGmail || smtpHost?.includes("gmail.com")) {
-        transportOptions.service = "gmail";
-      } else {
-        transportOptions.host = smtpHost;
-        transportOptions.port = portNum;
-        transportOptions.secure = isSecure;
-        if (!isSecure) {
-          transportOptions.tls = {
-            rejectUnauthorized: false
-          };
+      // Gmail suppresses Inbox delivery when SMTP_USER sends directly From/To the same Gmail account
+      // (it only stores a read copy in Sent). Use a +alias for From & To plus BCC to force Inbox delivery.
+      if (isSelfGmailSend) {
+        const senderIsSameGmail = !process.env.SMTP_FROM || normalizeGmailBase(process.env.SMTP_FROM.replace(/.*<([^>]+)>.*/, "$1")) === normalizeGmailBase(smtpUserEnv);
+        if (senderIsSameGmail) {
+          fromAddr = `"Le Fennec Malin Leads" <${buildGmailPlusAlias(smtpUserEnv, "noreply")}>`;
         }
+        if (!options.to.includes("+")) {
+          toAddr = buildGmailPlusAlias(options.to, "leads");
+        }
+        bccSet.add(options.to);
       }
 
-      const transporter = nodemailer.createTransport(transportOptions);
-      await transporter.sendMail({
-        from: process.env.SMTP_FROM || `"Le Fennec Malin" <${smtpUser}>`,
-        to: options.to,
+      const mailOptions: any = {
+        from: fromAddr,
+        to: toAddr,
         subject: options.subject,
         text: options.text,
         html: options.html,
         attachments: options.attachments || []
-      });
+      };
+      if (options.replyTo) {
+        mailOptions.replyTo = options.replyTo;
+      }
+      if (bccSet.size > 0) {
+        mailOptions.bcc = Array.from(bccSet);
+      }
+
+      await activeTransporter.sendMail(mailOptions);
 
       return { sent: true, provider: "smtp" };
     } catch (mailErr: any) {
       console.error(`[Email/SMTP] Failed sending to ${options.to}:`, mailErr.message);
       return { sent: false, provider: "smtp", error: mailErr.message, reason: "SMTP_ERROR" };
+    } finally {
+      if (created?.transporter) {
+        try { created.transporter.close(); } catch {}
+      }
     }
   }
 
@@ -1414,50 +1493,70 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
       }
     ] : [];
 
-    // 1. Send Admin Lead Email to lefennecmalin@gmail.com (and optional LEAD_RECIPIENT_EMAIL)
-    const adminResults = await Promise.all(
-      adminRecipients.map((addr) =>
-        sendEmail({
+    // Reuse a single SMTP transporter for all emails in this request to prevent concurrent Gmail login throttling
+    const sharedSmtp = createSmtpTransporter();
+    const adminResults: SendEmailResult[] = [];
+    const replyToClient = lead.email && typeof lead.email === "string" && lead.email.includes("@") ? lead.email.trim() : undefined;
+
+    try {
+      // 1. Send Admin Lead Email to lefennecmalin@gmail.com (and optional LEAD_RECIPIENT_EMAIL)
+      for (const addr of adminRecipients) {
+        const resItem = await sendEmail({
           to: addr,
           subject,
           text: textBody,
           html: htmlBody,
+          replyTo: replyToClient,
+          transporter: sharedSmtp?.transporter || null,
           attachments
-        })
-      )
-    );
-    const adminEmailResult = adminResults.find((r) => r.sent) || adminResults[0];
-
-    // 2. Send User Confirmation Email to the user AND also a copy to lefennecmalin@gmail.com (if not pre-verify step)
-    if (!isPreVerify) {
-      const confirmationTargets: Array<{ to: string; subject: string }> = [];
-      if (lead.email) {
-        confirmationTargets.push({
-          to: lead.email,
-          subject: sanitizeHeader(`✅ Confirmation de votre demande — Le Fennec Malin`)
         });
+        adminResults.push(resItem);
       }
-      for (const adminAddr of adminRecipients) {
-        if (!lead.email || adminAddr.toLowerCase() !== lead.email.toLowerCase()) {
+
+      // 2. Send User Confirmation Email to the user AND also a copy to lefennecmalin@gmail.com (if not pre-verify step)
+      if (!isPreVerify) {
+        const confirmationTargets: Array<{ to: string; subject: string; bcc?: string[]; replyTo?: string }> = [];
+        if (lead.email) {
+          const isLeadAdmin = adminRecipients.some((addr) => addr.toLowerCase() === lead.email.toLowerCase());
+          const bccAdmins = !isLeadAdmin
+            ? adminRecipients.map((a) => (normalizeGmailBase(a) ? buildGmailPlusAlias(a, "copie") : a))
+            : undefined;
           confirmationTargets.push({
-            to: adminAddr,
-            subject: sanitizeHeader(`✅ [COPIE CONFIRMATION CLIENT] ${lead.firstName} ${lead.lastName} — Le Fennec Malin`)
+            to: lead.email,
+            subject: sanitizeHeader(`✅ Confirmation de votre demande — Le Fennec Malin`),
+            bcc: bccAdmins
           });
         }
-      }
+        for (const adminAddr of adminRecipients) {
+          if (!lead.email || adminAddr.toLowerCase() !== lead.email.toLowerCase()) {
+            confirmationTargets.push({
+              to: adminAddr,
+              subject: sanitizeHeader(`✅ [COPIE CONFIRMATION CLIENT] ${lead.firstName} ${lead.lastName} — Le Fennec Malin`),
+              replyTo: replyToClient
+            });
+          }
+        }
 
-      await Promise.all(
-        confirmationTargets.map((target) =>
-          sendEmail({
+        for (const target of confirmationTargets) {
+          await sendEmail({
             to: target.to,
             subject: target.subject,
             text: userConfirmationText,
             html: userConfirmationHtml,
+            bcc: target.bcc,
+            replyTo: target.replyTo,
+            transporter: sharedSmtp?.transporter || null,
             attachments
-          }).catch(err => console.error("[LeadUserConfirmation] Error:", err))
-        )
-      );
+          }).catch(err => console.error("[LeadUserConfirmation] Error:", err));
+        }
+      }
+    } finally {
+      if (sharedSmtp?.transporter) {
+        try { sharedSmtp.transporter.close(); } catch {}
+      }
     }
+
+    const adminEmailResult = adminResults.find((r) => r.sent) || adminResults[0] || { sent: false, provider: "none", reason: "NO_RECIPIENT" };
 
     if (adminEmailResult.sent) {
       return res.json({
@@ -1824,6 +1923,12 @@ app.get("/api/debug-config", (req, res) => {
   const swissApiKeyPresent = typeof process.env.SWISS_API_KEY === "string" && process.env.SWISS_API_KEY.length > 0;
   const resendConfigured = typeof process.env.RESEND_API_KEY === "string" && process.env.RESEND_API_KEY.length > 0;
   const smtpConfigured = !!(process.env.SMTP_USER && process.env.SMTP_PASS);
+  const adminRecipient = process.env.LEAD_RECIPIENT_EMAIL || "lefennecmalin@gmail.com";
+  const smtpUserMatchesAdmin = Boolean(
+    process.env.SMTP_USER &&
+    normalizeGmailBase(process.env.SMTP_USER) !== null &&
+    normalizeGmailBase(process.env.SMTP_USER) === normalizeGmailBase(adminRecipient)
+  );
   
   res.json({
     success: true,
@@ -1832,7 +1937,8 @@ app.get("/api/debug-config", (req, res) => {
       SWISS_API_KEY: swissApiKeyPresent,
       EMAIL_RESEND_CONFIGURED: resendConfigured,
       EMAIL_SMTP_CONFIGURED: smtpConfigured,
-      LEAD_RECIPIENT_EMAIL: process.env.LEAD_RECIPIENT_EMAIL || "lefennecmalin@gmail.com",
+      SMTP_USER_MATCHES_ADMIN: smtpUserMatchesAdmin,
+      LEAD_RECIPIENT_EMAIL: adminRecipient,
       NODE_ENV: process.env.NODE_ENV || "not-set",
       VERCEL: !!process.env.VERCEL
     }

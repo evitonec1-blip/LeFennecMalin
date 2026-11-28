@@ -2430,7 +2430,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     teleportToTop();
 
     if (hasCompletedQuizContact) {
-      fetch('/api/submit-lead', {
+      fetch('/api/submit-lead/', {
         method: 'POST',
         keepalive: true,
         headers: {
@@ -2550,7 +2550,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
       }
 
       // Log lead as modal pre-verify with all form fields
-      fetch('/api/submit-lead', {
+      fetch('/api/submit-lead/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildLifeLeadPayload('life_pension_modal_pre_verify', { assureur: selectedAssureur }))
@@ -2592,7 +2592,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
 
       // Submit verified lead with complete form and filter data
       try {
-        await fetch('/api/submit-lead', {
+        await fetch('/api/submit-lead/', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -3881,7 +3881,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                       }
 
                                       // Log lead as pre-verify with complete form data
-                                      fetch('/api/submit-lead', {
+                                      fetch('/api/submit-lead/', {
                                         method: 'POST',
                                         headers: { 'Content-Type': 'application/json' },
                                         body: JSON.stringify(buildLifeLeadPayload('life_pre_verify'))
@@ -3995,7 +3995,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                       }
 
                                       // Submit final lead log with complete form data
-                                      await fetch('/api/submit-lead', {
+                                      await fetch('/api/submit-lead/', {
                                         method: 'POST',
                                         headers: { 'Content-Type': 'application/json' },
                                         body: JSON.stringify(buildLifeLeadPayload('life_verified'))
