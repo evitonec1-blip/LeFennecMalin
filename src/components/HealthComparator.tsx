@@ -280,7 +280,7 @@ const HEALTH_UI_TEXTS: Record<string, Record<string, any>> = {
     potentialSavingsLabel: "Économie potentielle :",
     upToLabel: "jusqu'à CHF",
     perYearLabel: "/ an",
-    savingsGapDesc: "{ui.savingsGapDesc}",
+    savingsGapDesc: "Comparez votre prime actuelle aux caisses les plus avantageuses de votre canton.",
     smartAdviceBadge: "Conseil Malin",
     cheapestLabel: "Le plus avantageux",
     netPriceLabel: "Prix total net 2027",
@@ -320,9 +320,9 @@ const HEALTH_UI_TEXTS: Record<string, Record<string, any>> = {
     callbackLunch: "Pause déjeuner (12h00 - 14h00)",
     callbackAfternoon: "L'après-midi (14h00 - 17h00)",
     callbackEvening: "En fin de journée (17h00 - 19h00)",
-    formErrorLabel: "{ui.formErrorLabel}",
+    formErrorLabel: "Veuillez remplir tous les champs obligatoires.",
     submitOfferBtn: "Valider ma demande gratuite",
-    privacyNote2: "{ui.privacyNote2}",
+    privacyNote2: "🔒 Données cryptées. Aucun démarchage abusif garanti. Conforme à la nLPD.",
     successTitle: "Demande transmise avec succès !",
     successBody: "Félicitations {firstName} ! Votre demande d'offre gratuite a bien été transmise à notre partenaire.",
     successFollowUp: "Un conseiller agréé indépendant va analyser votre dossier et vous contactera par téléphone d'ici quelques heures (créneau souhaité : {slot}). Votre prime finale est garantie neutre !",
@@ -2060,42 +2060,11 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
   };
 
   const handleOpenForm = (caisse: CaisseMaladie) => {
-    const phoneOk = validateInternationalPhone(formData.phone, phoneDialCode).valid;
-    const addrOk = validateAddressStructure(address).valid;
-    const hasCompletedQuizContact = Boolean(
-      formData.firstName &&
-      formData.lastName &&
-      formData.email &&
-      phoneOk &&
-      addrOk &&
-      consentAccepted &&
-      isEmailVerified
-    );
-
     setSelectedCaisse(caisse);
     setFormError(null);
-    setModalConsentAccepted(hasCompletedQuizContact);
+    setModalConsentAccepted(consentAccepted);
+    setFormSubmitted(hasSubmittedLeadRef.current);
     teleportToTop();
-
-    if (hasCompletedQuizContact) {
-      setFormSubmitted(true);
-      if (!hasSubmittedLeadRef.current) {
-        hasSubmittedLeadRef.current = true;
-        fetch('/api/submit-lead/', {
-          method: 'POST',
-          keepalive: true,
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(buildHealthLeadPayload('health_plan_selected', { caisse }))
-        }).catch((err) => {
-          hasSubmittedLeadRef.current = false;
-          console.error("[PlanSelectLeadError]", err);
-        });
-      }
-    } else {
-      setFormSubmitted(false);
-    }
   };
 
   const handleCloseForm = () => {
@@ -2239,7 +2208,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(buildHealthLeadPayload('health', { caisse: selectedCaisse }))
+        body: JSON.stringify(buildHealthLeadPayload('health_plan_selected', { caisse: selectedCaisse }))
       });
       const data = await res.json();
       if (!res.ok) {

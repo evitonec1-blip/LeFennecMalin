@@ -474,6 +474,19 @@ const LIFE_UI_TEXTS: Record<string, Record<string, string>> = {
     monthlyPensionOption: "Rente mensuelle",
     disabilityNoneOption: "Aucune",
     desiredMonthlyPensionLabel: "Rente mensuelle souhaitée",
+    callbackLabel: "Quand préférez-vous être rappelé ?",
+    callbackAnytime: "N'importe quand (9h00 - 18h00)",
+    callbackMorning: "Le matin (9h00 - 12h00)",
+    callbackLunch: "Pause déjeuner (12h00 - 14h00)",
+    callbackAfternoon: "L'après-midi (14h00 - 17h00)",
+    callbackEvening: "En fin de journée (17h00 - 19h00)",
+    slotAnytime: "N'importe quand",
+    slotMorning: "Matinée",
+    slotLunch: "Pause déjeuner",
+    slotAfternoon: "Après-midi",
+    slotEvening: "Soirée",
+    modalConfirmVerifiedBtn: "Valider ma demande gratuite",
+    followUpSlotNote: "Créneau de rappel souhaité :",
   },
   de: {
     heroTitle: "Säule 3a & Vorsorge Simulator Schweiz",
@@ -780,6 +793,19 @@ const LIFE_UI_TEXTS: Record<string, Record<string, string>> = {
     monthlyPensionOption: "Monatliche Rente",
     disabilityNoneOption: "Keine",
     desiredMonthlyPensionLabel: "Gewünschte monatliche Rente",
+    callbackLabel: "Wann möchten Sie zurückgerufen werden?",
+    callbackAnytime: "Jederzeit (9:00 - 18:00)",
+    callbackMorning: "Morgens (9:00 - 12:00)",
+    callbackLunch: "Mittagspause (12:00 - 14:00)",
+    callbackAfternoon: "Nachmittags (14:00 - 17:00)",
+    callbackEvening: "Abends (17:00 - 19:00)",
+    slotAnytime: "Jederzeit",
+    slotMorning: "Vormittag",
+    slotLunch: "Mittagspause",
+    slotAfternoon: "Nachmittag",
+    slotEvening: "Abend",
+    modalConfirmVerifiedBtn: "Meine kostenlose Anfrage bestätigen",
+    followUpSlotNote: "Gewünschtes Zeitfenster:",
   },
   en: {
     heroTitle: "Swiss Pillar 3a & Pension Simulator",
@@ -1086,6 +1112,19 @@ const LIFE_UI_TEXTS: Record<string, Record<string, string>> = {
     monthlyPensionOption: "Monthly pension",
     disabilityNoneOption: "None",
     desiredMonthlyPensionLabel: "Desired monthly pension",
+    callbackLabel: "When do you prefer to be called back?",
+    callbackAnytime: "Anytime (9:00 AM - 6:00 PM)",
+    callbackMorning: "Morning (9:00 AM - 12:00 PM)",
+    callbackLunch: "Lunch break (12:00 PM - 2:00 PM)",
+    callbackAfternoon: "Afternoon (2:00 PM - 5:00 PM)",
+    callbackEvening: "Late afternoon / Evening (5:00 PM - 7:00 PM)",
+    slotAnytime: "Anytime",
+    slotMorning: "Morning",
+    slotLunch: "Lunch break",
+    slotAfternoon: "Afternoon",
+    slotEvening: "Evening",
+    modalConfirmVerifiedBtn: "Submit my free request",
+    followUpSlotNote: "Preferred callback slot:",
   },
   it: {
     heroTitle: "Simulatore 3° Pilastro e Previdenza Svizzera",
@@ -1392,6 +1431,19 @@ const LIFE_UI_TEXTS: Record<string, Record<string, string>> = {
     monthlyPensionOption: "Rendita mensile",
     disabilityNoneOption: "Nessuna",
     desiredMonthlyPensionLabel: "Rendita mensile desiderata",
+    callbackLabel: "Quando preferisci essere richiamato?",
+    callbackAnytime: "In qualsiasi momento (9:00 - 18:00)",
+    callbackMorning: "Al mattino (9:00 - 12:00)",
+    callbackLunch: "Pausa pranzo (12:00 - 14:00)",
+    callbackAfternoon: "Nel pomeriggio (14:00 - 17:00)",
+    callbackEvening: "In serata (17:00 - 19:00)",
+    slotAnytime: "In qualsiasi momento",
+    slotMorning: "Mattina",
+    slotLunch: "Pausa pranzo",
+    slotAfternoon: "Pomeriggio",
+    slotEvening: "Sera",
+    modalConfirmVerifiedBtn: "Invia la mia richiesta gratuita",
+    followUpSlotNote: "Fascia oraria desiderata:",
   },
 
   es: {
@@ -1690,6 +1742,19 @@ const LIFE_UI_TEXTS: Record<string, Record<string, string>> = {
     step10Title: "Datos personales",
     step10Subtitle: "Estos datos permiten aplicar los baremos legales precisos y estimar tus riesgos.",
     seniority: "antigüedad",
+    callbackLabel: "¿Cuándo prefiere que le llamemos?",
+    callbackAnytime: "En cualquier momento (9:00 - 18:00)",
+    callbackMorning: "Por la mañana (9:00 - 12:00)",
+    callbackLunch: "Mediodía (12:00 - 14:00)",
+    callbackAfternoon: "Por la tarde (14:00 - 17:00)",
+    callbackEvening: "Al final de la tarde (17:00 - 19:00)",
+    slotAnytime: "Cualquier horario",
+    slotMorning: "Mañana",
+    slotLunch: "Mediodía",
+    slotAfternoon: "Tarde",
+    slotEvening: "Noche",
+    modalConfirmVerifiedBtn: "Confirmar mi solicitud gratuita",
+    followUpSlotNote: "Franja horaria preferida:",
   },
 
   pt: {
@@ -1987,6 +2052,19 @@ const LIFE_UI_TEXTS: Record<string, Record<string, string>> = {
     selectBtn: "Selecionar",
     step10Title: "Dados pessoais",
     step10Subtitle: "Estes dados permitem aplicar os baremos legais precisos e estimar os seus riscos.",
+    callbackLabel: "Quando prefere ser contactado?",
+    callbackAnytime: "A qualquer hora (9:00 - 18:00)",
+    callbackMorning: "De manhã (9:00 - 12:00)",
+    callbackLunch: "Hora de almoço (12:00 - 14:00)",
+    callbackAfternoon: "À tarde (14:00 - 17:00)",
+    callbackEvening: "Ao fim do dia (17:00 - 19:00)",
+    slotAnytime: "A qualquer hora",
+    slotMorning: "Manhã",
+    slotLunch: "Almoço",
+    slotAfternoon: "Tarde",
+    slotEvening: "Fim do dia",
+    modalConfirmVerifiedBtn: "Confirmar o meu pedido gratuito",
+    followUpSlotNote: "Horário preferido:",
   }
 };
 
@@ -2183,6 +2261,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
   // Stable idempotency key per session (prevents duplicate lead emails)
   const submissionIdRef = useRef<string>(`life_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
   const hasSubmittedLeadRef = useRef<boolean>(false);
+  const verifiedEmailRef = useRef<string | null>(null);
 
   // Modal contact form verification state
   const [selectedAssureur, setSelectedAssureur] = useState<AssureurVie | null>(null);
@@ -2193,6 +2272,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     email: '',
     phone: '',
     profession: 'salaried', // salaried or independent
+    timeSlot: 'anytime',
   });
   const [phoneDialCode, setPhoneDialCode] = useState<string>('+41');
   const [address, setAddress] = useState<StructuredAddress>({
@@ -2503,42 +2583,15 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
   };
 
   const handleOpenForm = (assureur: AssureurVie) => {
-    const phoneOk = validateInternationalPhone(formData.phone, phoneDialCode).valid;
-    const addrOk = validateAddressStructure(address).valid;
-    const hasCompletedQuizContact = Boolean(
-      formData.firstName &&
-      formData.lastName &&
-      formData.email &&
-      phoneOk &&
-      addrOk &&
-      consentAccepted &&
-      isEmailVerified
-    );
-
     setSelectedAssureur(assureur);
-    setFormSubmitted(hasCompletedQuizContact);
+    setFormSubmitted(hasSubmittedLeadRef.current);
     setFormError(null);
     setModalVerificationStep('details');
     setModalVerificationCodeInput('');
     setModalVerificationToken(null);
     setModalIsSendingCode(false);
-    setModalConsentAccepted(hasCompletedQuizContact);
+    setModalConsentAccepted(consentAccepted);
     teleportToTop();
-
-    if (hasCompletedQuizContact && !hasSubmittedLeadRef.current) {
-      hasSubmittedLeadRef.current = true;
-      fetch('/api/submit-lead/', {
-        method: 'POST',
-        keepalive: true,
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(buildLifeLeadPayload('life_plan_selected', { assureur }))
-      }).catch((err) => {
-        hasSubmittedLeadRef.current = false;
-        console.error("[LifePlanSelectLeadError]", err);
-      });
-    }
   };
 
   const handleCloseForm = () => {
@@ -2627,6 +2680,47 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     };
   };
 
+  const isModalEmailAlreadyVerified = Boolean(
+    isEmailVerified &&
+    verifiedEmailRef.current &&
+    verifiedEmailRef.current === formData.email.trim().toLowerCase()
+  );
+
+  const submitVerifiedLifeLead = async () => {
+    if (hasSubmittedLeadRef.current) {
+      setFormSubmitted(true);
+      return;
+    }
+
+    setIsSubmittingModal(true);
+    try {
+      const submitRes = await fetch('/api/submit-lead/', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(
+          buildLifeLeadPayload('life_plan_selected', {
+            assureur: selectedAssureur,
+          })
+        ),
+      });
+      const submitData = await submitRes.json();
+      if (!submitRes.ok) {
+        setFormError(submitData.error || "Impossible d'envoyer votre demande. Vérifiez vos coordonnées.");
+        setIsSubmittingModal(false);
+        return;
+      }
+      hasSubmittedLeadRef.current = true;
+      setFormSubmitted(true);
+    } catch (err) {
+      console.error("[SubmitError]", err);
+      setFormError("Erreur réseau lors de l'envoi de votre demande. Veuillez réessayer.");
+    } finally {
+      setIsSubmittingModal(false);
+    }
+  };
+
   const handleModalSendCode = async () => {
     if (!formData.firstName.trim() || !formData.lastName.trim() || !formData.email.trim()) {
       setFormError(ui.errFillRequired);
@@ -2649,6 +2743,12 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
 
     setFormData((p) => ({ ...p, phone: phoneCheck.e164! }));
     setFormError(null);
+
+    if (isModalEmailAlreadyVerified) {
+      await submitVerifiedLifeLead();
+      return;
+    }
+
     setModalIsSendingCode(true);
 
     try {
@@ -2706,37 +2806,10 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
         return;
       }
 
+      verifiedEmailRef.current = formData.email.trim().toLowerCase();
       setIsEmailVerified(true);
 
-      if (hasSubmittedLeadRef.current) {
-        setFormSubmitted(true);
-        return;
-      }
-
-      // Strictly ONE complete lead email once verified & offer selected
-      setIsSubmittingModal(true);
-      try {
-        const submitRes = await fetch('/api/submit-lead/', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(buildLifeLeadPayload('life_pension', { assureur: selectedAssureur }))
-        });
-        const submitData = await submitRes.json();
-        if (!submitRes.ok) {
-          setFormError(submitData.error || "Impossible d'envoyer votre demande. Vérifiez vos coordonnées.");
-          setIsSubmittingModal(false);
-          return;
-        }
-        hasSubmittedLeadRef.current = true;
-        setFormSubmitted(true);
-      } catch (err) {
-        console.error("[SubmitError]", err);
-        setFormError("Erreur réseau lors de l'envoi de votre demande. Veuillez réessayer.");
-      } finally {
-        setIsSubmittingModal(false);
-      }
+      await submitVerifiedLifeLead();
     } catch {
       setModalIsSendingCode(false);
       setFormError(ui.errVerifyCode);
@@ -4178,6 +4251,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                         return;
                                       }
 
+                                      verifiedEmailRef.current = formData.email.trim().toLowerCase();
                                       setIsEmailVerified(true);
                                       setIsAnalyzing(true);
                                     } catch {
@@ -4966,6 +5040,21 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                         </div>
                       </div>
 
+                      <div className="modal-stagger-item space-y-1.5">
+                        <label className="text-xs font-bold text-fennec-dark block">{ui.callbackLabel}</label>
+                        <select
+                          value={formData.timeSlot}
+                          onChange={(e) => setFormData(prev => ({ ...prev, timeSlot: e.target.value }))}
+                          className="w-full bg-white border border-fennec-cream/70 rounded-xl px-3 py-2 text-base md:text-sm text-fennec-dark focus:outline-none focus:border-fennec-tan font-medium"
+                        >
+                          <option value="anytime">{ui.callbackAnytime}</option>
+                          <option value="morning">{ui.callbackMorning}</option>
+                          <option value="lunch">{ui.callbackLunch}</option>
+                          <option value="afternoon">{ui.callbackAfternoon}</option>
+                          <option value="evening">{ui.callbackEvening}</option>
+                        </select>
+                      </div>
+
                       {/* Mandatory Client Consent */}
                       <div className="modal-stagger-item pt-1">
                         <label className="flex items-start space-x-2.5 cursor-pointer bg-fennec-cream/15 p-3 rounded-xl border border-fennec-cream/70 hover:bg-fennec-cream/25 transition-colors">
@@ -4991,11 +5080,23 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                       <div className="modal-stagger-item pt-2">
                         <button
                           type="button"
-                          disabled={modalIsSendingCode}
+                          disabled={modalIsSendingCode || isSubmittingModal}
                           onClick={handleModalSendCode}
-                          className="w-full py-3.5 bg-fennec-terracotta hover:bg-fennec-dark text-white font-display font-extrabold text-sm rounded-full shadow-md shadow-fennec-terracotta/20 transition-all flex items-center justify-center space-x-2 cursor-pointer"
+                          className="w-full py-3.5 bg-fennec-terracotta hover:bg-fennec-dark text-white font-display font-extrabold text-sm rounded-full shadow-md shadow-fennec-terracotta/20 transition-all flex items-center justify-center space-x-2 cursor-pointer disabled:opacity-60"
                         >
-                          {modalIsSendingCode ? (
+                          {isModalEmailAlreadyVerified ? (
+                            isSubmittingModal ? (
+                              <>
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                                <span>Envoi en cours...</span>
+                              </>
+                            ) : (
+                              <>
+                                <PhoneCall className="w-4 h-4" />
+                                <span>{ui.modalConfirmVerifiedBtn}</span>
+                              </>
+                            )
+                          ) : modalIsSendingCode ? (
                             <>
                               <svg className="animate-spin h-4 w-4 text-white" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
                               <span>{ui.modalSendingCodeBtn}</span>
@@ -5125,7 +5226,8 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                     {ui.thankYouPrefix} <strong>{formData.firstName}</strong>{ui.thankYouMiddle} <strong>{selectedAssureur.name}</strong> {ui.thankYouSuffix}
                   </p>
                   <p className="text-xs text-fennec-dark/70 leading-relaxed bg-fennec-cream/10 p-4 rounded-xl border border-fennec-cream/30">
-                    {ui.followUpPrefix} <strong>{formData.profession === 'salaried' ? ui.professionShortSalaried : ui.professionShortIndependent}</strong>{ui.followUpMiddle} <strong>{formData.phone}</strong> {ui.followUpSuffix}
+                    {ui.followUpPrefix} <strong>{formData.profession === 'salaried' ? ui.professionShortSalaried : ui.professionShortIndependent}</strong>{ui.followUpMiddle} <strong>{formData.phone}</strong> {ui.followUpSuffix}{' '}
+                    <span>({ui.followUpSlotNote} <strong>{formData.timeSlot === 'anytime' ? ui.slotAnytime : formData.timeSlot === 'morning' ? ui.slotMorning : formData.timeSlot === 'lunch' ? ui.slotLunch : formData.timeSlot === 'afternoon' ? ui.slotAfternoon : ui.slotEvening}</strong>)</span>
                   </p>
                   <div className="pt-4">
                     <button
