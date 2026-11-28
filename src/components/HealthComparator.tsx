@@ -2012,11 +2012,29 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
   };
 
   const handleOpenForm = (caisse: CaisseMaladie) => {
+    const hasCompletedQuizContact = Boolean(
+      formData.firstName &&
+      formData.lastName &&
+      formData.email &&
+      formData.phone &&
+      consentAccepted
+    );
+
     setSelectedCaisse(caisse);
     setFormSubmitted(false);
     setFormError(null);
-    setModalConsentAccepted(false);
+    setModalConsentAccepted(hasCompletedQuizContact);
     teleportToTop();
+
+    if (hasCompletedQuizContact) {
+      fetch('/api/submit-lead', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(buildHealthLeadPayload('health_plan_selected', { caisse }))
+      }).catch((err) => console.error("[PlanSelectLeadError]", err));
+    }
   };
 
   const handleCloseForm = () => {

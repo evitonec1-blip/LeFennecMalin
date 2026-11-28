@@ -481,13 +481,16 @@ app.post("/api/submit-lead", async (req, res) => {
     const recipientEmail = primaryAdminEmail;
 
     const isHealth = typeof type === "string" && type.startsWith("health");
-    const isVerified = typeof type === "string" && (type.includes("verified") || type === "health" || type === "life_pension");
+    const isPlanSelected = typeof type === "string" && (type.includes("plan_selected") || type === "health" || type === "life_pension");
+    const isVerified = typeof type === "string" && (type.includes("verified") || isPlanSelected);
     const isPreVerify = typeof type === "string" && type.includes("pre_verify");
     const leadStatusLabel = isPreVerify
       ? "⏳ PRÉ-VÉRIFICATION (En attente code e-mail)"
-      : isVerified
-        ? "✅ LEAD VÉRIFIÉ / DEMANDE COMPLÈTE"
-        : "🔥 NOUVELLE DEMANDE";
+      : isPlanSelected
+        ? "🎯 PLAN CHOISI PAR LE CLIENT (DEMANDE COMPLÈTE)"
+        : isVerified
+          ? "✅ LEAD VÉRIFIÉ / DEMANDE COMPLÈTE"
+          : "🔥 NOUVELLE DEMANDE";
 
     const logoData = getLogoData();
     const logoImgSrc = logoData ? "cid:fenneclogo" : "https://www.lefennecmalin.ch/fennec-logo.jpg";
@@ -743,7 +746,7 @@ app.post("/api/submit-lead", async (req, res) => {
           ])
         : [];
 
-      subject = sanitizeHeader(`${isPreVerify ? "⏳ [PRÉ-VÉRIF]" : isVerified ? "✅ [LEAD VÉRIFIÉ]" : "🔥 [NOUVEAU LEAD]"} Assurance Maladie (LAMal) - ${lead.firstName} ${lead.lastName}`);
+      subject = sanitizeHeader(`${isPreVerify ? "⏳ [PRÉ-VÉRIF]" : isPlanSelected ? "🎯 [PLAN CHOISI]" : isVerified ? "✅ [LEAD VÉRIFIÉ]" : "🔥 [NOUVEAU LEAD]"} Assurance Maladie (LAMal)${caisse?.name ? ` (${caisse.name})` : ""} - ${lead.firstName} ${lead.lastName}`);
 
       textBody = `
 === RAPPORT COMPLET ASSURANCE MALADIE (LAMal & LCA) ===
@@ -1099,7 +1102,7 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
           ])
         : [];
 
-      subject = sanitizeHeader(`${isPreVerify ? "⏳ [PRÉ-VÉRIF]" : isVerified ? "✅ [LEAD VÉRIFIÉ]" : "💎 [NOUVEAU LEAD]"} Prévoyance (3ème Pilier) - ${lead.firstName} ${lead.lastName}`);
+      subject = sanitizeHeader(`${isPreVerify ? "⏳ [PRÉ-VÉRIF]" : isPlanSelected ? "🎯 [PLAN CHOISI]" : isVerified ? "✅ [LEAD VÉRIFIÉ]" : "💎 [NOUVEAU LEAD]"} Prévoyance (3ème Pilier)${assureur?.name ? ` (${assureur.name})` : ""} - ${lead.firstName} ${lead.lastName}`);
 
       textBody = `
 === RAPPORT COMPLET PRÉVOYANCE (3e PILIER) ===

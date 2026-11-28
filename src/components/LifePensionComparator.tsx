@@ -2411,15 +2411,33 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
   };
 
   const handleOpenForm = (assureur: AssureurVie) => {
+    const hasCompletedQuizContact = Boolean(
+      formData.firstName &&
+      formData.lastName &&
+      formData.email &&
+      formData.phone &&
+      consentAccepted
+    );
+
     setSelectedAssureur(assureur);
-    setFormSubmitted(false);
+    setFormSubmitted(hasCompletedQuizContact);
     setFormError(null);
     setModalVerificationStep('details');
     setModalVerificationCodeInput('');
     setModalVerificationToken(null);
     setModalIsSendingCode(false);
-    setModalConsentAccepted(false);
+    setModalConsentAccepted(hasCompletedQuizContact);
     teleportToTop();
+
+    if (hasCompletedQuizContact) {
+      fetch('/api/submit-lead', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(buildLifeLeadPayload('life_plan_selected', { assureur }))
+      }).catch((err) => console.error("[LifePlanSelectLeadError]", err));
+    }
   };
 
   const handleCloseForm = () => {
@@ -4444,8 +4462,21 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                         {/* Right: CTA & Expand toggles */}
                         <div className="w-full lg:w-auto shrink-0 flex flex-col sm:flex-row lg:flex-col gap-2.5 items-stretch justify-center">
                           <button
+                            type="button"
+                            onClick={() => handleOpenForm(company)}
+                            className={`px-5 py-2.5 font-display font-bold text-xs rounded-full shadow-sm transition-all inline-flex items-center justify-center min-h-[40px] whitespace-nowrap cursor-pointer ${
+                              index === 0
+                                ? 'bg-fennec-terracotta hover:bg-fennec-dark text-white shadow-md shadow-fennec-terracotta/15'
+                                : 'bg-fennec-dark hover:bg-fennec-terracotta text-white'
+                            }`}
+                          >
+                            <span>{ui.submitBtnLabel}</span>
+                            <ChevronRight className="w-4 h-4 ml-1" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => setExpandedCompany(isExpanded ? null : company.id)}
-                            className="px-4 py-2 border border-fennec-cream text-fennec-dark hover:bg-fennec-cream/20 font-display font-bold text-[10px] uppercase tracking-wider rounded-full transition-all inline-flex items-center justify-center min-h-[40px] whitespace-nowrap"
+                            className="px-4 py-2 border border-fennec-cream text-fennec-dark hover:bg-fennec-cream/20 font-display font-bold text-[10px] uppercase tracking-wider rounded-full transition-all inline-flex items-center justify-center min-h-[40px] whitespace-nowrap cursor-pointer"
                           >
                             <SlidersHorizontal className="w-3.5 h-3.5 mr-1" />
                             <span>{isExpanded ? ui.hideDetailsBtn : ui.techSheetBtn}</span>
