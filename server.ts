@@ -893,10 +893,10 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
         </div>
       `;
 
-      userConfirmationText = `Bonjour ${lead.firstName},\n\nNous avons bien reçu votre demande d'offre comparative d'Assurance Maladie (LAMal) auprès de ${caisse?.name || "nos caisses partenaires"}.\n\nRécapitulatif :\n- Canton / NPA : ${filters?.canton || "N/A"} (${npaDisplay})\n- Franchise : CHF ${filters?.franchise ?? "300"}.- / an\n- Modèle(s) : ${caisse?.realModelName || modelLabel}\n- Complémentaires : ${suppLevelLabel}\n\nUn conseiller Feny étudie votre dossier pour optimiser votre tarif.\n\nCordialement,\nL'équipe Le Fennec Malin`;
+      userConfirmationText = `Bonjour ${lead.firstName},\n\nNous avons bien reçu votre demande d'offre comparative d'Assurance Maladie (LAMal) auprès de ${caisse?.name || "nos caisses partenaires"}.\n\n=== RÉCAPITULATIF COMPLET DE VOTRE DEMANDE ===\n${renderTextRows(healthPriorityRows.map(([k, v]) => [k, v]))}\n\n--- Vos coordonnées & Profil ---\n${renderTextRows(personalRows.map(([k, v]) => [k, v]))}\n\n--- Localisation & Situation LAMal ---\n${renderTextRows(situationRows.map(([k, v]) => [k, v]))}\n\n--- Complémentaires (LCA) & Préférences ---\n${renderTextRows(lcaAndPrefsRows.map(([k, v]) => [k, v]))}\n\n--- Offre sélectionnée ---\n${renderTextRows(selectedOfferRows.map(([k, v]) => [k, v]))}\n\nUn conseiller Feny étudie votre dossier pour optimiser votre tarif.\n\nCordialement,\nL'équipe Le Fennec Malin`;
 
       userConfirmationHtml = `
-        <div style="font-family: Arial, Helvetica, sans-serif; line-height: 1.6; color: #2F2921; max-width: 600px; border: 1px solid #ECE1D4; border-radius: 16px; overflow: hidden; margin: 0 auto; background-color: #FFFFFF; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
+        <div style="font-family: Arial, Helvetica, sans-serif; line-height: 1.6; color: #2F2921; max-width: 640px; border: 1px solid #ECE1D4; border-radius: 16px; overflow: hidden; margin: 0 auto; background-color: #FFFFFF; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
           <div style="background-color: #2F2921; color: #FFFFFF; padding: 24px; text-align: center; border-bottom: 4px solid #D36D53;">
             <div style="margin-bottom: 10px;">
               <img src="${logoImgSrc}" alt="Le Fennec Malin" style="width: 68px; height: 68px; border-radius: 50%; object-fit: cover; border: 3px solid #D36D53; display: inline-block; vertical-align: middle;" />
@@ -908,42 +908,51 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
           <div style="padding: 28px; background-color: #FCFAF8;">
             <p style="font-size: 16px; color: #2F2921; margin-top: 0;">Bonjour <strong>${safeFirstName}</strong>,</p>
             <p style="font-size: 14px; color: #4A4036; margin-bottom: 20px;">
-              Nous avons bien enregistré votre demande d'étude comparative d'assurance maladie pour <strong>${escapeHtml(caisse?.name || "Assurance Maladie LAMal")}</strong>.
+              Nous avons bien enregistré votre demande d'étude comparative d'assurance maladie pour <strong>${escapeHtml(effectiveCaisse?.name || "Assurance Maladie LAMal")}</strong>.
             </p>
 
-            <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 20px; margin-bottom: 24px;">
-              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase;">
-                📋 Récapitulatif de vos critères
+            <div style="background-color: #FFF5F2; border: 2px solid #D36D53; border-radius: 12px; padding: 18px; margin-bottom: 20px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #FAD1C7; padding-bottom: 6px; text-transform: uppercase;">
+                🎯 Offre choisie &amp; Informations essentielles
               </h3>
               <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #4A4036;">
-                <tr>
-                  <td style="padding: 5px 0; font-weight: bold; width: 45%;">Caisse demandée :</td>
-                  <td style="padding: 5px 0; font-weight: 700; color: #2F2921;">${escapeHtml(caisse?.name || "LAMal 2027")}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Prime nette calculée :</td>
-                  <td style="padding: 5px 0; font-weight: 800; color: #D36D53;">${computedPrem ? `CHF ${computedPrem.toFixed(2)} / mois` : "Selon offre officielle"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Canton &amp; NPA :</td>
-                  <td style="padding: 5px 0;">${escapeHtml(filters?.canton || "N/A")} — ${escapeHtml(npaDisplay)}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Franchise annuelle :</td>
-                  <td style="padding: 5px 0;">CHF ${escapeHtml(filters?.franchise ?? "300")}.- / an</td>
-                </tr>
-                <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Modèle(s) :</td>
-                  <td style="padding: 5px 0;">${escapeHtml(caisse?.realModelName || modelLabel)}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Complémentaires (LCA) :</td>
-                  <td style="padding: 5px 0;">${escapeHtml(suppLevelLabel)}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Téléphone de contact :</td>
-                  <td style="padding: 5px 0;">${safePhone}</td>
-                </tr>
+                ${renderHtmlRows(healthPriorityRows)}
+              </table>
+            </div>
+
+            <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px; margin-bottom: 20px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase;">
+                👤 Coordonnées &amp; Profil Personnel
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #4A4036;">
+                ${renderHtmlRows(personalRows)}
+              </table>
+            </div>
+
+            <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px; margin-bottom: 20px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase;">
+                ⚙️ Localisation, Situation Actuelle &amp; LAMal
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #4A4036;">
+                ${renderHtmlRows(situationRows)}
+              </table>
+            </div>
+
+            <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px; margin-bottom: 20px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase;">
+                🏥 Complémentaires (LCA), Santé &amp; Préférences
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #4A4036;">
+                ${renderHtmlRows(lcaAndPrefsRows)}
+              </table>
+            </div>
+
+            <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px; margin-bottom: 24px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase;">
+                💎 Détails de l'Offre Sélectionnée
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #4A4036;">
+                ${renderHtmlRows(selectedOfferRows)}
               </table>
             </div>
 
@@ -1298,10 +1307,10 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
         </div>
       `;
 
-      userConfirmationText = `Bonjour ${lead.firstName},\n\nNous avons bien reçu votre demande d'étude de Prévoyance (3ème Pilier) pour ${assureur?.name || "votre 3e pilier"}.\n\nRécapitulatif :\n- Type : ${pillarLabel}\n- Épargne : ${monthlyAmt ? `CHF ${monthlyAmt}.- / mois` : "Selon contrat"}\n- Durée : ${durNum ? `${durNum} ans` : "Jusqu'à la retraite"}\n- Canton : ${filters?.canton || "Suisse"}\n\nUn conseiller spécialisé étudie vos données afin d'optimiser vos déductions fiscales.\n\nCordialement,\nL'équipe Le Fennec Malin`;
+      userConfirmationText = `Bonjour ${lead.firstName},\n\nNous avons bien reçu votre demande d'étude de Prévoyance (3ème Pilier) pour ${assureur?.name || "votre 3e pilier"}.\n\n=== RÉCAPITULATIF COMPLET DE VOTRE DEMANDE ===\n${renderTextRows(lifePriorityRows.map(([k, v]) => [k, v]))}\n\n--- Vos coordonnées & Profil ---\n${renderTextRows(lifePersonalRows.map(([k, v]) => [k, v]))}\n\n--- Produit & Couvertures Risques ---\n${renderTextRows(lifeProductRows.map(([k, v]) => [k, v]))}\n\n--- Épargne, Risque & Retrait ---\n${renderTextRows(lifeSavingsRows.map(([k, v]) => [k, v]))}\n\n--- Situation Existante & Priorités ---\n${renderTextRows(lifeExistingRows.map(([k, v]) => [k, v]))}\n\n--- Offre sélectionnée ---\n${renderTextRows(lifeOfferRows.map(([k, v]) => [k, v]))}\n\nUn conseiller spécialisé étudie vos données afin d'optimiser vos déductions fiscales.\n\nCordialement,\nL'équipe Le Fennec Malin`;
 
       userConfirmationHtml = `
-        <div style="font-family: Arial, Helvetica, sans-serif; line-height: 1.6; color: #2F2921; max-width: 600px; border: 1px solid #ECE1D4; border-radius: 16px; overflow: hidden; margin: 0 auto; background-color: #FFFFFF; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
+        <div style="font-family: Arial, Helvetica, sans-serif; line-height: 1.6; color: #2F2921; max-width: 640px; border: 1px solid #ECE1D4; border-radius: 16px; overflow: hidden; margin: 0 auto; background-color: #FFFFFF; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
           <div style="background-color: #2F2921; color: #FFFFFF; padding: 24px; text-align: center; border-bottom: 4px solid #D36D53;">
             <div style="margin-bottom: 10px;">
               <img src="${logoImgSrc}" alt="Le Fennec Malin" style="width: 68px; height: 68px; border-radius: 50%; object-fit: cover; border: 3px solid #D36D53; display: inline-block; vertical-align: middle;" />
@@ -1313,38 +1322,60 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
           <div style="padding: 28px; background-color: #FCFAF8;">
             <p style="font-size: 16px; color: #2F2921; margin-top: 0;">Bonjour <strong>${safeFirstName}</strong>,</p>
             <p style="font-size: 14px; color: #4A4036; margin-bottom: 20px;">
-              Nous avons bien enregistré votre demande de simulation et d'optimisation fiscale pour votre <strong>${escapeHtml(pillarLabel)}</strong> auprès de <strong>${escapeHtml(assureur?.name || "nos partenaires prévoyance")}</strong>.
+              Nous avons bien enregistré votre demande de simulation et d'optimisation fiscale pour votre <strong>${escapeHtml(pillarLabel)}</strong> auprès de <strong>${escapeHtml(effectiveAssureur?.name || "nos partenaires prévoyance")}</strong>.
             </p>
 
-            <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 20px; margin-bottom: 24px;">
-              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase;">
-                📋 Récapitulatif de votre projet
+            <div style="background-color: #FFF5F2; border: 2px solid #D36D53; border-radius: 12px; padding: 18px; margin-bottom: 20px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #FAD1C7; padding-bottom: 6px; text-transform: uppercase;">
+                🎯 Offre choisie &amp; Informations essentielles
               </h3>
               <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #4A4036;">
-                <tr>
-                  <td style="padding: 5px 0; font-weight: bold; width: 45%;">Compagnie sélectionnée :</td>
-                  <td style="padding: 5px 0; font-weight: 700; color: #2F2921;">${escapeHtml(assureur?.name || "3e Pilier Suisse")}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Épargne mensuelle :</td>
-                  <td style="padding: 5px 0; font-weight: 800; color: #D36D53;">${monthlyAmt ? `CHF ${monthlyAmt}.- / mois` : "Selon contrat"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Gain fiscal estimé :</td>
-                  <td style="padding: 5px 0; font-weight: 700; color: #137333;">${taxSavingsYr ? `CHF ${taxSavingsYr.toLocaleString("fr-CH")}.- / an` : "Optimisé"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Durée prévue :</td>
-                  <td style="padding: 5px 0;">${durNum ? `${durNum} ans` : "Jusqu'à la retraite"}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Canton :</td>
-                  <td style="padding: 5px 0;">${escapeHtml(filters?.canton || "Suisse")}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 5px 0; font-weight: bold;">Téléphone de contact :</td>
-                  <td style="padding: 5px 0;">${safePhone}</td>
-                </tr>
+                ${renderHtmlRows(lifePriorityRows)}
+              </table>
+            </div>
+
+            <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px; margin-bottom: 20px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase;">
+                👤 Coordonnées &amp; Profil Personnel
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #4A4036;">
+                ${renderHtmlRows(lifePersonalRows)}
+              </table>
+            </div>
+
+            <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px; margin-bottom: 20px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase;">
+                🛡️ Produit &amp; Couvertures Risques
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #4A4036;">
+                ${renderHtmlRows(lifeProductRows)}
+              </table>
+            </div>
+
+            <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px; margin-bottom: 20px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase;">
+                📈 Épargne, Profil de Risque &amp; Retrait Anticipé
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #4A4036;">
+                ${renderHtmlRows(lifeSavingsRows)}
+              </table>
+            </div>
+
+            <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px; margin-bottom: 20px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase;">
+                ⚙️ Situation Existante &amp; Priorités
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #4A4036;">
+                ${renderHtmlRows(lifeExistingRows)}
+              </table>
+            </div>
+
+            <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px; margin-bottom: 24px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase;">
+                💎 Détails de l'Offre &amp; Compagnie Sélectionnée
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #4A4036;">
+                ${renderHtmlRows(lifeOfferRows)}
               </table>
             </div>
 
@@ -1397,15 +1428,35 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
     );
     const adminEmailResult = adminResults.find((r) => r.sent) || adminResults[0];
 
-    // 2. Send User Confirmation Email (if valid prospect email provided & not pre-verify step)
-    if (!isPreVerify && lead.email && !adminRecipients.some((addr) => addr.toLowerCase() === lead.email.toLowerCase())) {
-      await sendEmail({
-        to: lead.email,
-        subject: sanitizeHeader(`✅ Confirmation de votre demande — Le Fennec Malin`),
-        text: userConfirmationText,
-        html: userConfirmationHtml,
-        attachments
-      }).catch(err => console.error("[LeadUserConfirmation] Error:", err));
+    // 2. Send User Confirmation Email to the user AND also a copy to lefennecmalin@gmail.com (if not pre-verify step)
+    if (!isPreVerify) {
+      const confirmationTargets: Array<{ to: string; subject: string }> = [];
+      if (lead.email) {
+        confirmationTargets.push({
+          to: lead.email,
+          subject: sanitizeHeader(`✅ Confirmation de votre demande — Le Fennec Malin`)
+        });
+      }
+      for (const adminAddr of adminRecipients) {
+        if (!lead.email || adminAddr.toLowerCase() !== lead.email.toLowerCase()) {
+          confirmationTargets.push({
+            to: adminAddr,
+            subject: sanitizeHeader(`✅ [COPIE CONFIRMATION CLIENT] ${lead.firstName} ${lead.lastName} — Le Fennec Malin`)
+          });
+        }
+      }
+
+      await Promise.all(
+        confirmationTargets.map((target) =>
+          sendEmail({
+            to: target.to,
+            subject: target.subject,
+            text: userConfirmationText,
+            html: userConfirmationHtml,
+            attachments
+          }).catch(err => console.error("[LeadUserConfirmation] Error:", err))
+        )
+      );
     }
 
     if (adminEmailResult.sent) {
