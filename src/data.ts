@@ -336,7 +336,12 @@ export function calculateHealthPremium(
  * Dynamically computes the difference without arbitrary percentages.
  */
 export function calculateSavings(currentPremium: number, targetPremium: number): number {
-  return Math.max(0, Math.round((currentPremium - targetPremium) * 12));
+  if (!currentPremium || currentPremium <= 0 || !targetPremium || targetPremium <= 0) {
+    return 0;
+  }
+  const monthlyDiff = Math.round((currentPremium - targetPremium) * 100) / 100;
+  if (monthlyDiff <= 0) return 0;
+  return Math.round(monthlyDiff * 12 * 100) / 100;
 }
 
 /**
@@ -380,7 +385,7 @@ export function getLifeInsuranceEstimate(
   const annualIncome = extraParams?.annualIncome ?? 85000;
   
   const legalAnnualLimit = isEligibleForTaxDeduction
-    ? (hasSecondPillar ? 7258.00 : Math.min(annualIncome * 0.20, 36288.00))
+    ? (hasSecondPillar ? Math.min(7258.00, Math.max(0, annualIncome)) : Math.min(Math.max(0, annualIncome) * 0.20, 36288.00))
     : Infinity;
     
   const desiredAnnual = monthlyInvestment * 12;
@@ -395,8 +400,8 @@ export function getLifeInsuranceEstimate(
     // Risk premium based on average mortality for age brackets (approx CHF 0.08 per 1000 sum insured per month)
     riskPremiumMonthly += (extraParams.deathCoverageAmount / 1000) * 0.08;
   }
-  if (extraParams?.disabilityCoverageNeeded && extraParams?.disabilityCoverageNeeded !== 'none') {
-    riskPremiumMonthly += extraParams.disabilityCoverageNeeded === 'rente-1000' ? 6.50 : 3.50;
+  if (extraParams?.disabilityCoverageNeeded && extraParams.disabilityCoverageNeeded !== 'none') {
+    riskPremiumMonthly += (extraParams.disabilityCoverageNeeded === 'monthly-pension' || extraParams.disabilityCoverageNeeded === 'rente-1000' || extraParams.disabilityCoverageNeeded === 'rente') ? 6.50 : 3.50;
   }
   if (extraParams?.premiumExemptionNeeded) {
     riskPremiumMonthly += 2.20;

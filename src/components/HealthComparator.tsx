@@ -50,6 +50,11 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import gsap from 'gsap';
 import CompanyLogo from './CompanyLogo';
+import StructuredContactFields from './StructuredContactFields';
+import { validateInternationalPhone } from '../utils/phoneValidation';
+import { StructuredAddress, validateAddressStructure } from '../utils/addressValidation';
+import { computeHealthSavings } from '../utils/savingsCalculator';
+import { dispatchVerificationCode, verifyVerificationCode } from '../utils/verificationService';
 
 // Client-side cache for Vercel static deployment lookup fallback
 let cachedClientDb: Record<string, { premium: number; modelName: string }> | null = null;
@@ -1711,63 +1716,70 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
 
   const parseSwissToIso = (swissDate: string): string | null => {
     const parts = swissDate.split('.');
-    if (parts.length === 3) {
-      const day = parts[0];
-      const month = parts[1];
-      const year = parts[2];
-      if (day.length === 2 && month.length === 2 && year.length === 4) {
-        const d = parseInt(day, 10);
-        const m = parseInt(month, 10);
-        const y = parseInt(year, 10);
-        if (d >= 1 && d <= 31 && m >= 1 && m <= 12 && y >= 1900 && y <= 2027) {
-          return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
-        }
-      }
+    if (parts.length !== 3) return null;
+    const [day, month, year] = parts;
+    if (day.length !== 2 || month.length !== 2 || year.length !== 4) return null;
+    const d = parseInt(day, 10);
+    const m = parseInt(month, 10);
+    const y = parseInt(year, 10);
+    const now = new Date();
+    if (Number.isNaN(d) || Number.isNaN(m) || Number.isNaN(y) || y < 1900 || y > now.getFullYear()) {
+      return null;
     }
-    return null;
+    const candidate = new Date(y, m - 1, d);
+    if (
+      candidate.getFullYear() !== y ||
+      candidate.getMonth() !== m - 1 ||
+      candidate.getDate() !== d ||
+      candidate > now
+    ) {
+      return null;
+    }
+    return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+  };
+
+  const computeExactAge = (isoDate: string): number | null => {
+    const parts = isoDate.split('-');
+    if (parts.length !== 3) return null;
+    const y = parseInt(parts[0], 10);
+    const m = parseInt(parts[1], 10);
+    const d = parseInt(parts[2], 10);
+    const now = new Date();
+    let age = now.getFullYear() - y;
+    const monthDiff = (now.getMonth() + 1) - m;
+    if (monthDiff < 0 || (monthDiff === 0 && now.getDate() < d)) {
+      age--;
+    }
+    return age >= 0 && age <= 125 ? age : null;
   };
 
   const handleBirthDateTypedChange = (val: string) => {
-    // Only keep numbers
     const digits = val.replace(/\D/g, '').slice(0, 8);
-    
-    // Auto-format as DD.MM.YYYY
     let formatted = '';
-    if (digits.length > 0) {
-      formatted += digits.substring(0, 2);
-    }
-    if (digits.length > 2) {
-      formatted += '.' + digits.substring(2, 4);
-    }
-    if (digits.length > 4) {
-      formatted += '.' + digits.substring(4, 8);
-    }
-    
+    if (digits.length > 0) formatted += digits.substring(0, 2);
+    if (digits.length > 2) formatted += '.' + digits.substring(2, 4);
+    if (digits.length > 4) formatted += '.' + digits.substring(4, 8);
     setTypedBirthDate(formatted);
-    
+
     if (digits.length === 8) {
       const iso = parseSwissToIso(formatted);
       if (iso) {
         handleBirthDateChange(iso);
       } else {
-        // Clear birthDate if invalid to prevent progression
         handleFilterChange('birthDate', undefined);
       }
     } else {
-      // Clear birthDate if incomplete
       handleFilterChange('birthDate', undefined);
     }
   };
 
   const parsedBirthDateInfo = useMemo(() => {
     if (!filters.birthDate) return null;
-    const parts = filters.birthDate.split('-');
-    if (parts.length !== 3) return null;
-    const year = parseInt(parts[0], 10);
-    const age = new Date().getFullYear() - year;
+    const age = computeExactAge(filters.birthDate);
+    if (age === null) return null;
     let label = 'Adulte (26+)';
     if (age <= 18) label = 'Enfant (0-18)';
-    else if (age <= 25) label = 'Jeune (19-25)';
+    else if (age <= 25) label = 'Jeune adulte (19-25)';
     return { age, label };
   }, [filters.birthDate]);
 
@@ -1775,9 +1787,8 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
   const handleBirthDateChange = (dateVal: string) => {
     handleFilterChange('birthDate', dateVal);
     if (dateVal) {
-      const birthYear = new Date(dateVal).getFullYear();
-      const currentYear = 2027;
-      const age = currentYear - birthYear;
+      const age = computeExactAge(dateVal);
+      if (age === null) return;
       let category: 'adult' | 'young' | 'child' = 'adult';
       if (age <= 18) {
         category = 'child';
@@ -1849,7 +1860,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     };
   }, [isAnalyzing]);
 
-  // Modal contact form state
+  // Modal & structured contact form state
   const [selectedCaisse, setSelectedCaisse] = useState<CaisseMaladie | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [formData, setFormData] = useState({
@@ -1859,14 +1870,44 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     phone: '',
     timeSlot: 'anytime',
   });
+  const [phoneDialCode, setPhoneDialCode] = useState<string>('+41');
+  const [address, setAddress] = useState<StructuredAddress>({
+    houseNumber: '',
+    street: '',
+    postalCode: startZip || '',
+    city: resolvedInfo?.city || '',
+    country: 'CH',
+  });
+  const [isEmailVerified, setIsEmailVerified] = useState<boolean>(false);
+  const [isSubmittingModal, setIsSubmittingModal] = useState<boolean>(false);
   const [formSubmitted, setFormSubmitted] = useState(false);
+  const submissionIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `health-${crypto.randomUUID()}`
+      : `health-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  );
+  const hasSubmittedLeadRef = useRef<boolean>(false);
+
+  // Sync postal code & city from Step 1 Swiss NPA lookup without inventing street/houseNumber
+  useEffect(() => {
+    if (resolvedInfo && (!address.country || address.country === 'CH')) {
+      setAddress((prev) => {
+        if (prev.verified) return prev;
+        return {
+          ...prev,
+          postalCode: prev.postalCode || resolvedInfo.zip || '',
+          city: prev.city || resolvedInfo.city || '',
+        };
+      });
+    }
+  }, [resolvedInfo]);
 
   // Real premiums fetched from the backend (priminfo.admin.ch)
   const [realPremiums, setRealPremiums] = useState<any[]>([]);
   const [loadingReal, setLoadingReal] = useState<boolean>(false);
 
-  // User's current premium details
-  const [currentCaisseId, setCurrentCaisseId] = useState<string>('1562');
+  // User's current premium details (never auto-invented from DB)
+  const [currentCaisseId, setCurrentCaisseId] = useState<string>('');
   const [currentPremiumInput, setCurrentPremiumInput] = useState<number>(0);
   const [userHasEditedCurrentPremium, setUserHasEditedCurrentPremium] = useState<boolean>(false);
 
@@ -1891,19 +1932,6 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
 
         if (active) {
           setRealPremiums(results);
-
-          // Automatically set user's default current premium to their matched current caisse rate if they haven't modified it manually
-          const matchedCurrent = results.find(
-            (rp: any) => rp.insurerId === currentCaisseId && rp.modelType === filters.model
-          ) || results.find(
-            (rp: any) => rp.insurerId === currentCaisseId
-          );
-
-          if (matchedCurrent && !userHasEditedCurrentPremium) {
-            // Cut 4.75 CHF environmental tax redistribution deduction
-            const netCurrent = Math.max(0, Math.round((matchedCurrent.premium - REDISTRIBUTION_DEDUCTION) * 100) / 100);
-            setCurrentPremiumInput(netCurrent);
-          }
         }
       } catch (err) {
         console.error("[HealthComparator] Failed to fetch premiums:", err);
@@ -1916,7 +1944,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     return () => {
       active = false;
     };
-  }, [filters.zipCode, filters.franchise, filters.ageCategory, filters.birthDate, filters.accidentCoverage, currentCaisseId, filters.model, filters.selectedModels, selectedLocality, selectedRegionCode]);
+  }, [filters.zipCode, filters.franchise, filters.ageCategory, filters.birthDate, filters.accidentCoverage, filters.model, filters.selectedModels, selectedLocality, selectedRegionCode]);
 
   // Computed premiums list: Return ALL matching offers for ALL insurers matching selected models
   const calculatedResults = useMemo(() => {
@@ -1981,25 +2009,26 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     return validResults[0];
   }, [calculatedResults]);
 
-  // Dynamic individual savings computation using the calculateSavings function
-  const estimatedSavings = useMemo(() => {
-    const validResults = calculatedResults.filter(r => r.computedPremium > 0);
-    if (validResults.length === 0) return 0;
-    const cheapestPremium = validResults[0].computedPremium;
-    
-    // If the user hasn't input or got a valid current premium, fall back to the highest premium
-    const current = currentPremiumInput > 0 
-      ? currentPremiumInput 
-      : validResults[validResults.length - 1].computedPremium;
+  // Single authoritative savings computation (never invents missing figures or flips negative differences)
+  const savingsSummary = useMemo(() => {
+    const validResults = calculatedResults.filter((r) => r.computedPremium > 0);
+    const cheapestPremium = validResults.length > 0 ? validResults[0].computedPremium : null;
+    const currentVal = filters.hasCurrentInsurer === true && currentPremiumInput > 0 ? currentPremiumInput : null;
+    return computeHealthSavings({
+      hasCurrentInsurer: filters.hasCurrentInsurer,
+      userProvidedCurrentPremium: userHasEditedCurrentPremium,
+      currentPremium: currentVal,
+      proposedPremium: cheapestPremium,
+    });
+  }, [calculatedResults, currentPremiumInput, filters.hasCurrentInsurer, userHasEditedCurrentPremium]);
 
-    return calculateSavings(current, cheapestPremium);
-  }, [calculatedResults, currentPremiumInput]);
+  const estimatedSavings = savingsSummary.annualSavings ?? 0;
 
   const handleFilterChange = <K extends keyof HealthFilterState>(key: K, value: HealthFilterState[K]) => {
     setFilters((prev) => {
       const updated = { ...prev, [key]: value };
-      
-      // If age category changes, adjust franchise to valid default
+
+      // Age category adjusts default franchise legally
       if (key === 'ageCategory') {
         if (value === 'child') {
           updated.franchise = 0;
@@ -2007,34 +2036,65 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
           updated.franchise = 2500;
         }
       }
+
+      // Men cannot select maternity pregnancy benefit
+      if (key === 'gender' && value === 'M') {
+        updated.isExpecting = false;
+      }
+
+      // If no supplementary insurance is requested, reset LCA and health declaration fields cleanly
+      if (key === 'supplementaryType' && value === 'none') {
+        updated.hospitalDivision = 'none';
+        updated.hasAlternativeMedicine = false;
+        updated.hasDental = false;
+        updated.hasRiskySports = false;
+        updated.hasFrequentTravel = false;
+        updated.isExpecting = false;
+        updated.hasChronicConditions = undefined;
+        updated.hasActiveTreatments = undefined;
+        updated.hasMedicalHistory = undefined;
+      }
+
       return updated;
     });
   };
 
   const handleOpenForm = (caisse: CaisseMaladie) => {
+    const phoneOk = validateInternationalPhone(formData.phone, phoneDialCode).valid;
+    const addrOk = validateAddressStructure(address).valid;
     const hasCompletedQuizContact = Boolean(
       formData.firstName &&
       formData.lastName &&
       formData.email &&
-      formData.phone &&
-      consentAccepted
+      phoneOk &&
+      addrOk &&
+      consentAccepted &&
+      isEmailVerified
     );
 
     setSelectedCaisse(caisse);
-    setFormSubmitted(false);
     setFormError(null);
     setModalConsentAccepted(hasCompletedQuizContact);
     teleportToTop();
 
     if (hasCompletedQuizContact) {
-      fetch('/api/submit-lead/', {
-        method: 'POST',
-        keepalive: true,
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(buildHealthLeadPayload('health_plan_selected', { caisse }))
-      }).catch((err) => console.error("[PlanSelectLeadError]", err));
+      setFormSubmitted(true);
+      if (!hasSubmittedLeadRef.current) {
+        hasSubmittedLeadRef.current = true;
+        fetch('/api/submit-lead/', {
+          method: 'POST',
+          keepalive: true,
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(buildHealthLeadPayload('health_plan_selected', { caisse }))
+        }).catch((err) => {
+          hasSubmittedLeadRef.current = false;
+          console.error("[PlanSelectLeadError]", err);
+        });
+      }
+    } else {
+      setFormSubmitted(false);
     }
   };
 
@@ -2048,20 +2108,30 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     type: string,
     extra: Record<string, any> = {}
   ) => {
-    const resolvedCaisseId = filters.currentInsurerId || currentCaisseId;
-    const currentCaisseName =
-      CAISSES_MALADIE.find((c) => c.id === resolvedCaisseId)?.name || "";
+    const hasInsurer = filters.hasCurrentInsurer === true;
+    const resolvedCaisseId = hasInsurer ? (filters.currentInsurerId || currentCaisseId || undefined) : undefined;
+    const currentCaisseName = hasInsurer && resolvedCaisseId
+      ? (CAISSES_MALADIE.find((c) => c.id === resolvedCaisseId)?.name || "")
+      : "";
     const effectiveCurrentPremium =
-      filters.currentPremium !== undefined && filters.currentPremium > 0
-        ? filters.currentPremium
-        : currentPremiumInput || 0;
-    const effectiveCommune = selectedLocality || resolvedInfo?.city || "";
+      hasInsurer && (filters.currentPremium ?? currentPremiumInput) > 0
+        ? (filters.currentPremium || currentPremiumInput)
+        : 0;
+    const effectiveCommune = selectedLocality || resolvedInfo?.city || address.city || "";
     const effectiveServicePref = filters.servicePreference || "hybrid";
     const effectiveServiceImp = filters.clientServiceImportance || "medium";
     const effectiveBudget = filters.maxMonthlyBudget || 450;
-    const effectiveTermination = filters.hasCurrentInsurer
-      ? filters.terminationOption || "december"
-      : undefined;
+    const effectiveTermination = hasInsurer ? (filters.terminationOption || "december") : undefined;
+
+    const phoneValidation = validateInternationalPhone(formData.phone, phoneDialCode);
+    const addrValidation = validateAddressStructure(address);
+    const chosenCaisse = extra.caisse || bestValueCaisse;
+    const offerSavings = computeHealthSavings({
+      hasCurrentInsurer: filters.hasCurrentInsurer,
+      userProvidedCurrentPremium: userHasEditedCurrentPremium,
+      currentPremium: effectiveCurrentPremium > 0 ? effectiveCurrentPremium : null,
+      proposedPremium: chosenCaisse?.computedPremium ?? null,
+    });
 
     const topOffers = calculatedResults.slice(0, 5).map((o) => ({
       id: o.id,
@@ -2076,7 +2146,18 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
 
     return {
       type,
-      lead: { ...formData },
+      submissionId: submissionIdRef.current,
+      lead: {
+        ...formData,
+        phone: phoneValidation.e164 || formData.phone,
+        phoneDialCode,
+        address: addrValidation.normalized,
+        houseNumber: addrValidation.normalized.houseNumber,
+        street: addrValidation.normalized.street,
+        postalCode: addrValidation.normalized.postalCode,
+        city: addrValidation.normalized.city,
+        country: addrValidation.normalized.country,
+      },
       filters: {
         ...filters,
         npa: filters.zipCode,
@@ -2084,6 +2165,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
         currentInsurerId: resolvedCaisseId,
         currentCaisseName,
         currentPremium: effectiveCurrentPremium,
+        yearsWithCurrent: hasInsurer ? filters.yearsWithCurrent : undefined,
         terminationOption: effectiveTermination,
         servicePreference: effectiveServicePref,
         clientServiceImportance: effectiveServiceImp,
@@ -2100,10 +2182,11 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
         resolvedCanton: resolvedInfo?.canton,
         resolvedZone: resolvedInfo?.zone,
         currentCaisseName,
-        currentPremiumInput,
+        currentPremiumInput: effectiveCurrentPremium,
         userHasEditedCurrentPremium,
-        estimatedMonthlySavings: estimatedSavings,
-        estimatedAnnualSavings: Math.round(estimatedSavings * 12 * 100) / 100,
+        estimatedMonthlySavings: offerSavings.monthlySavings ?? undefined,
+        estimatedAnnualSavings: offerSavings.annualSavings ?? undefined,
+        savingsStatus: offerSavings.status,
         totalOffersCount: calculatedResults.length,
         bestOffer: bestValueCaisse
           ? {
@@ -2124,33 +2207,62 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.firstName || !formData.lastName || !formData.email || !formData.phone) {
+    if (!formData.firstName.trim() || !formData.lastName.trim() || !formData.email.trim()) {
       setFormError(ui.formErrorLabel);
+      return;
+    }
+    const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
+    if (!phoneCheck.valid) {
+      setFormError(phoneCheck.error || "Veuillez saisir un numéro de téléphone international valide.");
+      return;
+    }
+    const addrCheck = validateAddressStructure(address);
+    if (!addrCheck.valid) {
+      setFormError(addrCheck.firstError || "Veuillez renseigner votre adresse postale complète.");
       return;
     }
     if (!modalConsentAccepted) {
       setFormError(ui.errConsentRequired || "Le consentement au traitement des données (nLPD) est obligatoire.");
       return;
     }
+
     setFormError(null);
-    
+    if (hasSubmittedLeadRef.current) {
+      setFormSubmitted(true);
+      return;
+    }
+
+    setIsSubmittingModal(true);
     try {
-      await fetch('/api/submit-lead/', {
+      const res = await fetch('/api/submit-lead/', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(buildHealthLeadPayload('health', { caisse: selectedCaisse }))
       });
+      const data = await res.json();
+      if (!res.ok) {
+        setFormError(data.error || "Impossible d'envoyer votre demande. Vérifiez vos coordonnées.");
+        setIsSubmittingModal(false);
+        return;
+      }
+      hasSubmittedLeadRef.current = true;
+      setFormSubmitted(true);
     } catch (err) {
       console.error("[SubmitError]", err);
+      setFormError("Erreur réseau lors de l'envoi de votre demande. Veuillez réessayer.");
+    } finally {
+      setIsSubmittingModal(false);
     }
-
-    setFormSubmitted(true);
   };
 
-  // Next step handler in wizard
+  // Next step handler in wizard (skips Step 6 health declaration when no supplementary insurance is requested)
   const nextStep = () => {
+    if (currentStep === 5 && filters.supplementaryType === 'none') {
+      setCurrentStep(7);
+      return;
+    }
     if (currentStep < 8) {
       setCurrentStep(prev => prev + 1);
     }
@@ -2158,6 +2270,10 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
 
   // Prev step handler in wizard
   const prevStep = () => {
+    if (currentStep === 7 && filters.supplementaryType === 'none') {
+      setCurrentStep(5);
+      return;
+    }
     if (currentStep > 1) {
       setCurrentStep(prev => prev - 1);
     }
@@ -2273,10 +2389,15 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
   const isNextDisabled = useMemo(() => {
     if (currentStep === 1) return !resolvedInfo;
     if (currentStep === 2) return !filters.birthDate || !filters.gender || !filters.nationality;
-    if (currentStep === 3) return filters.hasCurrentInsurer === undefined;
+    if (currentStep === 3) {
+      if (filters.hasCurrentInsurer === undefined) return true;
+      if (filters.hasCurrentInsurer === true && !filters.currentInsurerId) return true;
+      return false;
+    }
     if (currentStep === 6) {
-      return filters.hasChronicConditions === undefined || 
-             filters.hasActiveTreatments === undefined || 
+      if (filters.supplementaryType === 'none') return false;
+      return filters.hasChronicConditions === undefined ||
+             filters.hasActiveTreatments === undefined ||
              filters.hasMedicalHistory === undefined;
     }
     if (currentStep === 8) return true;
@@ -2831,9 +2952,13 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                         onClick={() => {
                                           handleFilterChange('hasCurrentInsurer', option.value);
                                           if (!option.value) {
-                                            // Reset current values if none
-                                            handleFilterChange('currentPremium', 0);
+                                            handleFilterChange('currentInsurerId', undefined);
+                                            handleFilterChange('currentPremium', undefined);
+                                            handleFilterChange('yearsWithCurrent', undefined);
+                                            handleFilterChange('terminationOption', undefined);
+                                            setCurrentCaisseId('');
                                             setCurrentPremiumInput(0);
+                                            setUserHasEditedCurrentPremium(false);
                                           }
                                         }}
                                         className={`p-3 rounded-xl border text-xs font-bold text-center transition-all ${
@@ -2849,23 +2974,31 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                 </div>
                               </div>
 
+                              {/* Conditional message for new arrivals without existing Swiss insurer */}
+                              {filters.hasCurrentInsurer === false && (
+                                <div className="p-4 bg-emerald-50/70 rounded-2xl border border-emerald-200 text-xs text-emerald-900 leading-relaxed animate-in fade-in duration-200">
+                                  <strong>Nouvelle affiliation en Suisse :</strong> aucune caisse maladie actuelle n’est à sélectionner. Nous comparerons directement les primes officielles 2027 adaptées à votre profil.
+                                </div>
+                              )}
+
                               {/* Conditional Form Fields */}
-                              {filters.hasCurrentInsurer && (
+                              {filters.hasCurrentInsurer === true && (
                                 <div className="space-y-4 p-4.5 bg-fennec-cream/15 rounded-2xl border border-fennec-cream/50 animate-in fade-in slide-in-from-top-2 duration-250">
                                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                     {/* Insurer list */}
                                     <div className="space-y-1.5">
                                       <label className="text-[10px] font-bold text-fennec-brown uppercase tracking-wider block">
-                                        {ui.currentInsurer}
+                                        {ui.currentInsurer} *
                                       </label>
                                       <select
-                                        value={filters.currentInsurerId || '1562'}
+                                        value={filters.currentInsurerId || ''}
                                         onChange={(e) => {
-                                          handleFilterChange('currentInsurerId', e.target.value);
+                                          handleFilterChange('currentInsurerId', e.target.value || undefined);
                                           setCurrentCaisseId(e.target.value);
                                         }}
                                         className="w-full bg-white border border-fennec-cream/80 rounded-xl px-3 py-2 text-xs text-fennec-dark focus:outline-none focus:ring-1 focus:ring-fennec-terracotta"
                                       >
+                                        <option value="">-- Sélectionnez votre caisse actuelle --</option>
                                         {CAISSES_MALADIE.map((caisse) => (
                                           <option key={caisse.id} value={caisse.id}>
                                             {caisse.name}
@@ -2882,13 +3015,15 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                       <input
                                         type="number"
                                         min={0}
+                                        step="0.05"
                                         value={filters.currentPremium || ''}
-                                        placeholder="Ex: 380"
+                                        placeholder="Ex: 380.00 (optionnel)"
                                         onChange={(e) => {
-                                          const val = Number(e.target.value);
-                                          handleFilterChange('currentPremium', val);
+                                          const rawVal = e.target.value;
+                                          const val = rawVal === '' ? 0 : Math.max(0, Number(rawVal));
+                                          handleFilterChange('currentPremium', val > 0 ? val : undefined);
                                           setCurrentPremiumInput(val);
-                                          setUserHasEditedCurrentPremium(true);
+                                          setUserHasEditedCurrentPremium(val > 0);
                                         }}
                                         className="w-full bg-white border border-fennec-cream/80 rounded-xl px-3 py-2 text-xs text-fennec-dark focus:outline-none focus:ring-1 focus:ring-fennec-terracotta font-mono font-bold"
                                       />
@@ -3495,17 +3630,16 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                   />
                                 </div>
 
-                                <div className="space-y-1">
-                                  <label className="text-[10px] font-black text-fennec-brown uppercase tracking-wider block">{ui.phoneLabel}</label>
-                                  <input 
-                                    type="tel" 
-                                    required
-                                    placeholder="Ex: 079 123 45 67"
-                                    value={formData.phone}
-                                    onChange={(e) => setFormData(p => ({ ...p, phone: e.target.value }))}
-                                    className="w-full bg-white border border-fennec-cream/80 rounded-xl px-3 py-2 text-xs text-fennec-dark focus:ring-1 focus:ring-fennec-terracotta"
-                                  />
-                                </div>
+                                <StructuredContactFields
+                                  phone={formData.phone}
+                                  phoneDialCode={phoneDialCode}
+                                  onPhoneChange={(val, dial) => {
+                                    setFormData((p) => ({ ...p, phone: val }));
+                                    setPhoneDialCode(dial);
+                                  }}
+                                  address={address}
+                                  onAddressChange={setAddress}
+                                />
 
                                 {/* Mandatory Client Consent */}
                                 <div className="pt-1">
@@ -3533,36 +3667,44 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                   type="button"
                                   disabled={isSendingCode}
                                   onClick={async () => {
-                                    if (!formData.firstName || !formData.lastName || !formData.email || !formData.phone) {
+                                    if (!formData.firstName.trim() || !formData.lastName.trim() || !formData.email.trim()) {
                                       setVerificationError(ui.errFillRequired);
+                                      return;
+                                    }
+                                    const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
+                                    if (!phoneCheck.valid || !phoneCheck.e164) {
+                                      setVerificationError(phoneCheck.error || "Numéro de téléphone international invalide.");
+                                      return;
+                                    }
+                                    const addrCheck = validateAddressStructure(address);
+                                    if (!addrCheck.valid) {
+                                      setVerificationError(addrCheck.firstError || "Veuillez compléter votre adresse postale (rue, numéro, code postal, ville, pays).");
                                       return;
                                     }
                                     if (!consentAccepted) {
                                       setVerificationError(ui.errConsentRequired);
                                       return;
                                     }
+
+                                    setFormData((p) => ({ ...p, phone: phoneCheck.e164! }));
                                     setVerificationError(null);
                                     setIsSendingCode(true);
-                                    
+
                                     try {
-                                      const res = await fetch('/api/send-verification-code', {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({ 
-                                          email: formData.email, 
-                                          firstName: formData.firstName, 
-                                          lastName: formData.lastName, 
-                                          phone: formData.phone 
-                                        })
+                                      const { ok, data } = await dispatchVerificationCode({
+                                        channel: 'email',
+                                        email: formData.email,
+                                        firstName: formData.firstName,
+                                        lastName: formData.lastName,
+                                        phone: phoneCheck.e164,
                                       });
-                                      const data = await res.json();
-                                      if (!res.ok || !data.success) {
+                                      if (!ok || !data.success) {
                                         setVerificationError(data.error || ui.errSendingCode);
                                         setIsSendingCode(false);
                                         return;
                                       }
                                       if (data.verificationToken) setVerificationToken(data.verificationToken);
-                                      
+
                                       const isDelivered = !!data.emailSent;
                                       setCodeSentByEmail(isDelivered);
                                       const fallback = data.fallbackCode || data.devCodeNotice || null;
@@ -3573,16 +3715,9 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                         setVerificationCodeInput('');
                                       }
 
-                                      // Log lead as pre-verify with all form fields
-                                      fetch('/api/submit-lead/', {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify(buildHealthLeadPayload('health_pre_verify'))
-                                      }).catch(() => {});
-
                                       setIsSendingCode(false);
                                       setVerificationStep('code');
-                                    } catch(e: any) {
+                                    } catch {
                                       setIsSendingCode(false);
                                       setVerificationError(ui.errContactServer);
                                     }
@@ -3670,32 +3805,23 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                     setIsSendingCode(true);
 
                                     try {
-                                      const res = await fetch('/api/verify-code', {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({
-                                          email: formData.email,
-                                          code: verificationCodeInput,
-                                          verificationToken
-                                        })
+                                      const { ok, data } = await verifyVerificationCode({
+                                        channel: 'email',
+                                        email: formData.email,
+                                        phone: formData.phone,
+                                        code: verificationCodeInput,
+                                        verificationToken
                                       });
-                                      const data = await res.json();
                                       setIsSendingCode(false);
 
-                                      if (!res.ok || !data.verified) {
+                                      if (!ok || !data.verified) {
                                         setVerificationError(data.error || ui.errIncorrectCode);
                                         return;
                                       }
 
-                                      // Submit final lead log with all form fields
-                                      await fetch('/api/submit-lead/', {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify(buildHealthLeadPayload('health_verified'))
-                                      }).catch(() => {});
-
+                                      setIsEmailVerified(true);
                                       setIsAnalyzing(true);
-                                    } catch(e: any) {
+                                    } catch {
                                       setIsSendingCode(false);
                                       setVerificationError(ui.errVerifyCode);
                                     }
@@ -3720,19 +3846,15 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                       setIsSendingCode(true);
                                       setVerificationError(null);
                                       try {
-                                        const res = await fetch('/api/send-verification-code', {
-                                          method: 'POST',
-                                          headers: { 'Content-Type': 'application/json' },
-                                          body: JSON.stringify({ 
-                                            email: formData.email, 
-                                            firstName: formData.firstName, 
-                                            lastName: formData.lastName, 
-                                            phone: formData.phone 
-                                          })
+                                        const { ok, data } = await dispatchVerificationCode({
+                                          channel: 'email',
+                                          email: formData.email,
+                                          firstName: formData.firstName,
+                                          lastName: formData.lastName,
+                                          phone: formData.phone,
                                         });
-                                        const data = await res.json();
                                         setIsSendingCode(false);
-                                        if (res.ok && data.success) {
+                                        if (ok && data.success) {
                                           if (data.verificationToken) setVerificationToken(data.verificationToken);
                                           const isDelivered = !!data.emailSent;
                                           setCodeSentByEmail(isDelivered);
@@ -3873,42 +3995,62 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                 </div>
                 
                 <p className="text-[10px] text-fennec-dark/70 leading-relaxed">
-                  {ui.savingsCalcDesc} <code className="font-mono font-bold text-[9px]">calculateSavings()</code>{ui.savingsCalcDescSuffix}
+                  {filters.hasCurrentInsurer === false
+                    ? "Nouvelle affiliation en Suisse : aucune caisse actuelle n'est prise en compte pour le calcul d'économie."
+                    : "Saisissez votre caisse et votre prime mensuelle actuelle exacte pour calculer la différence réelle sur votre budget."}
                 </p>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                  <div className="space-y-1">
-                    <label className="text-[9px] font-bold text-fennec-brown uppercase tracking-wider block">{ui.myInsurerLabel}</label>
-                    <select
-                      value={currentCaisseId}
-                      onChange={(e) => {
-                        const newId = e.target.value;
-                        setCurrentCaisseId(newId);
-                        setUserHasEditedCurrentPremium(false); // let useEffect reset to the default of this insurer
-                      }}
-                      className="w-full bg-white border border-fennec-cream/70 rounded-xl px-2.5 py-1.5 text-xs text-fennec-dark font-medium focus:outline-none focus:border-fennec-tan"
+                {filters.hasCurrentInsurer === false ? (
+                  <div className="bg-white/80 border border-fennec-cream rounded-xl p-3 text-xs text-fennec-dark flex flex-col gap-2">
+                    <span className="font-semibold text-emerald-800">Nouvelle arrivée / affiliation en Suisse</span>
+                    <button
+                      type="button"
+                      onClick={() => handleFilterChange('hasCurrentInsurer', true)}
+                      className="text-[11px] font-bold text-fennec-terracotta hover:underline text-left cursor-pointer"
                     >
-                      {CAISSES_MALADIE.map((c) => (
-                        <option key={c.id} value={c.id}>{c.name}</option>
-                      ))}
-                    </select>
+                      Comparer quand même avec une prime actuelle →
+                    </button>
                   </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div className="space-y-1">
+                      <label className="text-[9px] font-bold text-fennec-brown uppercase tracking-wider block">{ui.myInsurerLabel}</label>
+                      <select
+                        value={currentCaisseId || filters.currentInsurerId || ''}
+                        onChange={(e) => {
+                          const newId = e.target.value;
+                          setCurrentCaisseId(newId);
+                          handleFilterChange('currentInsurerId', newId || undefined);
+                        }}
+                        className="w-full bg-white border border-fennec-cream/70 rounded-xl px-2.5 py-1.5 text-xs text-fennec-dark font-medium focus:outline-none focus:border-fennec-tan"
+                      >
+                        <option value="">-- Sélectionner --</option>
+                        {CAISSES_MALADIE.map((c) => (
+                          <option key={c.id} value={c.id}>{c.name}</option>
+                        ))}
+                      </select>
+                    </div>
 
-                  <div className="space-y-1">
-                    <label className="text-[9px] font-bold text-fennec-brown uppercase tracking-wider block">{ui.myPremiumLabel}</label>
-                    <input
-                      type="number"
-                      min={40}
-                      max={1200}
-                      value={currentPremiumInput || ''}
-                      onChange={(e) => {
-                        setCurrentPremiumInput(Number(e.target.value));
-                        setUserHasEditedCurrentPremium(true);
-                      }}
-                      className="w-full bg-white border border-fennec-cream/70 rounded-xl px-2.5 py-1.5 text-xs text-fennec-dark font-bold focus:outline-none focus:border-fennec-tan"
-                    />
+                    <div className="space-y-1">
+                      <label className="text-[9px] font-bold text-fennec-brown uppercase tracking-wider block">{ui.myPremiumLabel}</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={2000}
+                        step="0.05"
+                        placeholder="Ex: 380.00"
+                        value={currentPremiumInput || ''}
+                        onChange={(e) => {
+                          const val = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value));
+                          setCurrentPremiumInput(val);
+                          setUserHasEditedCurrentPremium(val > 0);
+                          handleFilterChange('currentPremium', val > 0 ? val : undefined);
+                        }}
+                        className="w-full bg-white border border-fennec-cream/70 rounded-xl px-2.5 py-1.5 text-xs text-fennec-dark font-bold focus:outline-none focus:border-fennec-tan"
+                      />
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
 
               {/* Quick Profile Summary Pills */}
@@ -4118,23 +4260,33 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
               
 
 
-              {/* Savings Highlighter Badge */}
+              {/* Savings Highlighter Badge (authoritative shared calculation) */}
               {bestValueCaisse && (
-                <div className="bg-emerald-50/70 border border-emerald-100 rounded-2xl p-5 flex flex-col sm:flex-row items-center sm:justify-between text-center sm:text-left gap-4">
+                <div className={`border rounded-2xl p-5 flex flex-col sm:flex-row items-center sm:justify-between text-center sm:text-left gap-4 ${
+                  savingsSummary.status === 'positive'
+                    ? 'bg-emerald-50/70 border-emerald-200'
+                    : savingsSummary.status === 'more_expensive'
+                      ? 'bg-amber-50/70 border-amber-200'
+                      : 'bg-fennec-cream/25 border-fennec-cream'
+                }`}>
                   <div className="flex items-center space-x-3.5">
-                    <div className="p-2.5 bg-emerald-100 rounded-xl text-emerald-600">
-                      <Sparkles className="w-6 h-6 animate-pulse" />
+                    <div className={`p-2.5 rounded-xl ${
+                      savingsSummary.status === 'positive'
+                        ? 'bg-emerald-100 text-emerald-700'
+                        : 'bg-fennec-cream text-fennec-terracotta'
+                    }`}>
+                      <Sparkles className="w-6 h-6" />
                     </div>
                     <div>
-                      <h4 className="font-display font-bold text-base text-emerald-950">
-                        {ui.potentialSavingsLabel} <span className="text-fennec-red font-black">{ui.upToLabel} {estimatedSavings}.- {ui.perYearLabel}</span>
+                      <h4 className="font-display font-bold text-base text-fennec-dark">
+                        {savingsSummary.summaryBannerTitleFr}
                       </h4>
-                      <p className="text-xs text-emerald-800/80">
-                        {ui.savingsGapDesc}
+                      <p className="text-xs text-fennec-dark/75">
+                        {savingsSummary.summaryBannerDescFr}
                       </p>
                     </div>
                   </div>
-                  <div className="px-4 py-2 bg-emerald-600 text-white rounded-xl font-display font-black text-xs uppercase tracking-wider shadow-xs">
+                  <div className="px-4 py-2 bg-fennec-dark text-white rounded-xl font-display font-black text-xs uppercase tracking-wider shadow-xs">
                     {ui.smartAdviceBadge}
                   </div>
                 </div>
@@ -4410,19 +4562,17 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                     />
                   </div>
 
-                  <div className="modal-stagger-item space-y-1.5">
-                    <label className="text-xs font-bold text-fennec-dark block">{ui.phoneLabel2}</label>
-                    <input 
-                      type="tel" 
-                      required
-                      placeholder="079 123 45 67"
-                      value={formData.phone}
-                      onChange={(e) => setFormData(prev => ({...prev, phone: e.target.value}))}
-                      onMouseEnter={() => setFenyAdvice(HEALTH_ADVICE_MAP.phone)}
-                      onMouseLeave={() => setFenyAdvice(null)}
-                      onFocus={() => setFenyAdvice(HEALTH_ADVICE_MAP.phone)}
-                      onBlur={() => setFenyAdvice(null)}
-                      className="w-full bg-fennec-cream/5 border border-fennec-cream/70 rounded-xl px-3 py-2 text-base md:text-sm text-fennec-dark focus:outline-none focus:border-fennec-tan font-medium"
+                  <div className="modal-stagger-item">
+                    <StructuredContactFields
+                      compact
+                      phone={formData.phone}
+                      phoneDialCode={phoneDialCode}
+                      onPhoneChange={(val, dial) => {
+                        setFormData((prev) => ({ ...prev, phone: val }));
+                        setPhoneDialCode(dial);
+                      }}
+                      address={address}
+                      onAddressChange={setAddress}
                     />
                   </div>
 
@@ -4465,10 +4615,11 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                   <div className="modal-stagger-item pt-2">
                     <button
                       type="submit"
-                      className="w-full py-3.5 bg-fennec-terracotta hover:bg-fennec-dark text-white font-display font-extrabold text-sm rounded-full shadow-md shadow-fennec-terracotta/20 transition-all flex items-center justify-center space-x-2"
+                      disabled={isSubmittingModal}
+                      className="w-full py-3.5 bg-fennec-terracotta hover:bg-fennec-dark text-white font-display font-extrabold text-sm rounded-full shadow-md shadow-fennec-terracotta/20 transition-all flex items-center justify-center space-x-2 disabled:opacity-60"
                     >
-                      <PhoneCall className="w-4 h-4" />
-                      <span>{ui.submitOfferBtn}</span>
+                      {isSubmittingModal ? <Loader2 className="w-4 h-4 animate-spin" /> : <PhoneCall className="w-4 h-4" />}
+                      <span>{isSubmittingModal ? "Envoi en cours..." : ui.submitOfferBtn}</span>
                     </button>
                     <span className="text-[10px] text-fennec-dark/50 text-center block mt-2">
                       {ui.privacyNote2}

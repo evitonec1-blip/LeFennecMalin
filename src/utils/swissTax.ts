@@ -24,11 +24,14 @@ export interface TaxCalculationResult {
  * Returns the exact Swiss 3a contribution limit for 2026
  */
 export function getSwiss3aLimit(hasSecondPillar: boolean, annualIncome: number): number {
+  const safeIncome = Math.max(0, annualIncome || 0);
+  if (safeIncome <= 0) return 0;
+
   if (hasSecondPillar) {
-    return 7258.00; // Exact 2026 legal max for salaried with LPP
+    return Math.min(7258.00, safeIncome); // Exact 2026 legal max for salaried with LPP (capped at earned AVS income)
   } else {
     // Independent without LPP: 20% of net income, capped at CHF 36'288 for 2026
-    const twentyPercent = Math.round((annualIncome * 0.20) * 100) / 100;
+    const twentyPercent = Math.round((safeIncome * 0.20) * 100) / 100;
     return Math.min(twentyPercent, 36288.00);
   }
 }

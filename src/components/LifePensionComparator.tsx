@@ -9,6 +9,10 @@ import { LifeFilterState, AssureurVie } from '../types';
 import { calculateSwiss3rdPillarSimulation } from '../utils/swissTax';
 import { useLanguage } from '../i18n/LanguageContext';
 import { teleportToTop } from '../utils/scrollUtils';
+import StructuredContactFields from './StructuredContactFields';
+import { validateInternationalPhone } from '../utils/phoneValidation';
+import { StructuredAddress, validateAddressStructure } from '../utils/addressValidation';
+import { dispatchVerificationCode, verifyVerificationCode } from '../utils/verificationService';
 import fenyWinking from '../assets/images/Gemini_Generated_Image_qxhpmlqxhpmlqxhp.png';
 import fenyThinking from '../assets/images/feny_thinking_1783331247759.jpg';
 import fenyAvatar from '../assets/images/feny_mascot_avatar_1783245725195.jpg';
@@ -2025,8 +2029,9 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     productType: 'equity-savings',
     equityPart: '50%',
     deathCoverageNeeded: false,
-    deathCoverageAmount: 50000,
+    deathCoverageAmount: undefined,
     disabilityCoverageNeeded: 'none',
+    disabilityPensionAmount: undefined,
     premiumExemptionNeeded: true,
     hasDependents: false,
     savingAmount: 300,
@@ -2041,13 +2046,14 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     hasExistingThirdPillar: false,
     existingInsurer: '',
     existingAmount: 0,
-    transferType: 'new',
+    transferType: undefined,
     priorityRank1: 'yield',
     priorityRank2: 'fees',
   });
 
   const [monthlyAmount, setMonthlyAmount] = useState<number>(300);
   const [duration, setDuration] = useState<number>(25);
+  const hasEditedDurationRef = useRef<boolean>(false);
 
   // Local state for formatted typing birthday input (JJ.MM.AAAA)
   const [typedBirthDate, setTypedBirthDate] = useState<string>(() => {
@@ -2059,60 +2065,70 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     return '09.07.1995';
   });
 
+  const computeExactAge = (isoDate: string): number | null => {
+    const parts = isoDate.split('-').map((p) => parseInt(p, 10));
+    if (parts.length !== 3 || parts.some(Number.isNaN)) return null;
+    const [y, m, d] = parts;
+    const today = new Date();
+    let age = today.getFullYear() - y;
+    const monthDiff = (today.getMonth() + 1) - m;
+    if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < d)) {
+      age -= 1;
+    }
+    return age;
+  };
+
   const parseSwissToIso = (swissDate: string): string | null => {
     const parts = swissDate.split('.');
-    if (parts.length === 3) {
-      const day = parts[0];
-      const month = parts[1];
-      const year = parts[2];
-      if (day.length === 2 && month.length === 2 && year.length === 4) {
-        const d = parseInt(day, 10);
-        const m = parseInt(month, 10);
-        const y = parseInt(year, 10);
-        if (d >= 1 && d <= 31 && m >= 1 && m <= 12 && y >= 1900 && y <= 2026) {
-          return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
-        }
-      }
-    }
-    return null;
+    if (parts.length !== 3) return null;
+    const [day, month, year] = parts;
+    if (day.length !== 2 || month.length !== 2 || year.length !== 4) return null;
+    const d = parseInt(day, 10);
+    const m = parseInt(month, 10);
+    const y = parseInt(year, 10);
+    const currentYear = new Date().getFullYear();
+    if (Number.isNaN(d) || Number.isNaN(m) || Number.isNaN(y)) return null;
+    if (y < 1900 || y > currentYear || m < 1 || m > 12 || d < 1 || d > 31) return null;
+    const dt = new Date(y, m - 1, d);
+    if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
+    if (dt > new Date()) return null;
+    return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
   };
 
   const handleBirthDateTypedChange = (val: string) => {
-    // Only keep numbers
     const digits = val.replace(/\D/g, '').slice(0, 8);
-    
-    // Auto-format as DD.MM.YYYY
     let formatted = '';
-    if (digits.length > 0) {
-      formatted += digits.substring(0, 2);
-    }
-    if (digits.length > 2) {
-      formatted += '.' + digits.substring(2, 4);
-    }
-    if (digits.length > 4) {
-      formatted += '.' + digits.substring(4, 8);
-    }
-    
+    if (digits.length > 0) formatted += digits.substring(0, 2);
+    if (digits.length > 2) formatted += '.' + digits.substring(2, 4);
+    if (digits.length > 4) formatted += '.' + digits.substring(4, 8);
+
     setTypedBirthDate(formatted);
-    
+
     if (digits.length === 8) {
       const iso = parseSwissToIso(formatted);
       if (iso) {
-        setFilters(prev => ({ ...prev, birthDate: iso }));
+        const exactAge = computeExactAge(iso);
+        const suggestedDuration = exactAge !== null ? Math.max(5, Math.min(45, 65 - exactAge)) : 25;
+        setFilters((prev) => ({
+          ...prev,
+          birthDate: iso,
+          investmentHorizon: !hasEditedDurationRef.current ? suggestedDuration : prev.investmentHorizon,
+        }));
+        if (!hasEditedDurationRef.current) {
+          setDuration(suggestedDuration);
+        }
       } else {
-        setFilters(prev => ({ ...prev, birthDate: undefined }));
+        setFilters((prev) => ({ ...prev, birthDate: undefined }));
       }
     } else {
-      setFilters(prev => ({ ...prev, birthDate: undefined }));
+      setFilters((prev) => ({ ...prev, birthDate: undefined }));
     }
   };
 
   const parsedBirthDateInfo = useMemo(() => {
     if (!filters.birthDate) return null;
-    const parts = filters.birthDate.split('-');
-    if (parts.length !== 3) return null;
-    const year = parseInt(parts[0], 10);
-    const age = new Date().getFullYear() - year;
+    const age = computeExactAge(filters.birthDate);
+    if (age === null) return null;
     return { age };
   }, [filters.birthDate]);
 
@@ -2151,7 +2167,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
   const [expandedCompany, setExpandedCompany] = useState<string | null>(null);
   const [offersTab, setOffersTab] = useState<'all' | 'yield' | 'guaranteed' | 'partner'>('all');
 
-  // SMS & Email verification states
+  // Verification states (Email active, SMS-ready architecture)
   const [verificationStep, setVerificationStep] = useState<'details' | 'code'>('details');
   const [verificationCodeInput, setVerificationCodeInput] = useState<string>('');
   const [verificationError, setVerificationError] = useState<string | null>(null);
@@ -2162,6 +2178,11 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
   const [modalCodeSentByEmail, setModalCodeSentByEmail] = useState<boolean>(false);
   const [modalFallbackDevCode, setModalFallbackDevCode] = useState<string | null>(null);
   const [consentAccepted, setConsentAccepted] = useState<boolean>(false);
+  const [isEmailVerified, setIsEmailVerified] = useState<boolean>(false);
+
+  // Stable idempotency key per session (prevents duplicate lead emails)
+  const submissionIdRef = useRef<string>(`life_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
+  const hasSubmittedLeadRef = useRef<boolean>(false);
 
   // Modal contact form verification state
   const [selectedAssureur, setSelectedAssureur] = useState<AssureurVie | null>(null);
@@ -2173,12 +2194,22 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     phone: '',
     profession: 'salaried', // salaried or independent
   });
+  const [phoneDialCode, setPhoneDialCode] = useState<string>('+41');
+  const [address, setAddress] = useState<StructuredAddress>({
+    houseNumber: '',
+    street: '',
+    postalCode: '',
+    city: '',
+    country: 'CH',
+    verified: false,
+  });
   const [formSubmitted, setFormSubmitted] = useState(false);
   const [modalVerificationStep, setModalVerificationStep] = useState<'details' | 'code'>('details');
   const [modalVerificationCodeInput, setModalVerificationCodeInput] = useState<string>('');
   const [modalVerificationToken, setModalVerificationToken] = useState<string | null>(null);
   const [modalIsSendingCode, setModalIsSendingCode] = useState<boolean>(false);
   const [modalConsentAccepted, setModalConsentAccepted] = useState<boolean>(false);
+  const [isSubmittingModal, setIsSubmittingModal] = useState<boolean>(false);
 
   useEffect(() => {
     let intervalId: NodeJS.Timeout;
@@ -2348,11 +2379,12 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
         }
       );
 
-      // Perform exact, 2026-regulation compliant Swiss Tax and payout simulation
+      // Perform exact Swiss Tax and payout simulation (never invent income when unemployed or zero)
+      const effectiveIncome = filters.employmentStatus === 'unemployed' ? 0 : Math.max(0, Number(filters.annualIncome ?? 0));
       const taxAndPayout = calculateSwiss3rdPillarSimulation({
         type: filters.type as any,
-        annualIncome: filters.annualIncome || 85000,
-        hasSecondPillar: filters.hasSecondPillar,
+        annualIncome: effectiveIncome,
+        hasSecondPillar: filters.employmentStatus === 'unemployed' ? false : filters.hasSecondPillar,
         savingAmount: monthlyAmount,
         savingFrequency: 'monthly',
         canton: filters.canton || 'GE',
@@ -2404,19 +2436,83 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
   }, [quizMode, isAnalyzing, offersTab, simulatedResults]);
 
   const handleFilterChange = <K extends keyof LifeFilterState>(key: K, value: LifeFilterState[K]) => {
-    setFilters((prev) => ({
-      ...prev,
-      [key]: value,
-    }));
+    setFilters((prev) => {
+      const updated = { ...prev, [key]: value };
+
+      // Employment status: unemployed individuals have no AVS income and no active 2nd pillar LPP
+      if (key === 'employmentStatus') {
+        if (value === 'unemployed') {
+          updated.hasSecondPillar = false;
+          updated.annualIncome = 0;
+        } else if (prev.employmentStatus === 'unemployed' && (!updated.annualIncome || updated.annualIncome === 0)) {
+          updated.annualIncome = 85000;
+        }
+      }
+
+      // Product type vs Equity share & risk consistency
+      if (key === 'productType') {
+        if (value === 'pure-savings') {
+          updated.equityPart = '0%';
+          updated.riskTolerance = 'prudent';
+          updated.reactionToDrop = 'hold';
+        } else if (prev.equityPart === '0%') {
+          updated.equityPart = '50%';
+        }
+      }
+
+      // Death coverage amount is only applicable when deathCoverageNeeded === true
+      if (key === 'deathCoverageNeeded') {
+        if (value === false) {
+          updated.deathCoverageAmount = undefined;
+        } else if (!prev.deathCoverageAmount) {
+          updated.deathCoverageAmount = 50000;
+        }
+      }
+
+      // Disability pension amount is only applicable when monthly-pension is selected
+      if (key === 'disabilityCoverageNeeded') {
+        if (value === 'none') {
+          updated.disabilityPensionAmount = undefined;
+        } else if (value === 'monthly-pension' && !prev.disabilityPensionAmount) {
+          updated.disabilityPensionAmount = 1500;
+        }
+      }
+
+      // Early withdrawal horizon is only applicable when earlyWithdrawalReason !== 'none'
+      if (key === 'earlyWithdrawalReason') {
+        if (value === 'none') {
+          updated.earlyWithdrawalHorizon = 'none';
+        } else if (prev.earlyWithdrawalHorizon === 'none') {
+          updated.earlyWithdrawalHorizon = undefined;
+        }
+      }
+
+      // Existing 3rd pillar details only apply when hasExistingThirdPillar === true
+      if (key === 'hasExistingThirdPillar') {
+        if (value === false) {
+          updated.existingInsurer = '';
+          updated.existingAmount = 0;
+          updated.transferType = undefined;
+        } else if (!prev.transferType) {
+          updated.transferType = 'new';
+        }
+      }
+
+      return updated;
+    });
   };
 
   const handleOpenForm = (assureur: AssureurVie) => {
+    const phoneOk = validateInternationalPhone(formData.phone, phoneDialCode).valid;
+    const addrOk = validateAddressStructure(address).valid;
     const hasCompletedQuizContact = Boolean(
       formData.firstName &&
       formData.lastName &&
       formData.email &&
-      formData.phone &&
-      consentAccepted
+      phoneOk &&
+      addrOk &&
+      consentAccepted &&
+      isEmailVerified
     );
 
     setSelectedAssureur(assureur);
@@ -2429,7 +2525,8 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     setModalConsentAccepted(hasCompletedQuizContact);
     teleportToTop();
 
-    if (hasCompletedQuizContact) {
+    if (hasCompletedQuizContact && !hasSubmittedLeadRef.current) {
+      hasSubmittedLeadRef.current = true;
       fetch('/api/submit-lead/', {
         method: 'POST',
         keepalive: true,
@@ -2437,7 +2534,10 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(buildLifeLeadPayload('life_plan_selected', { assureur }))
-      }).catch((err) => console.error("[LifePlanSelectLeadError]", err));
+      }).catch((err) => {
+        hasSubmittedLeadRef.current = false;
+        console.error("[LifePlanSelectLeadError]", err);
+      });
     }
   };
 
@@ -2456,7 +2556,10 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     extra: Record<string, any> = {}
   ) => {
     const annualAmount = monthlyAmount * 12;
-    const maxAnnualDeduction = filters.hasSecondPillar ? currentCeilingSalaried : currentCeilingIndependent;
+    const isUnemployed = filters.employmentStatus === 'unemployed';
+    const maxAnnualDeduction = isUnemployed
+      ? 0
+      : (filters.hasSecondPillar ? currentCeilingSalaried : currentCeilingIndependent);
     const bestResult = simulatedResults[0];
     const totalTaxSavingsOverTerm = bestResult?.taxSavingsPerYear ? bestResult.taxSavingsPerYear * duration : 0;
     const topOffers = simulatedResults.slice(0, 5).map((o) => ({
@@ -2469,11 +2572,27 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
       taxSavingsPerYear: o.taxSavingsPerYear,
     }));
 
+    const phoneValidation = validateInternationalPhone(formData.phone, phoneDialCode);
+    const addrValidation = validateAddressStructure(address);
+
     return {
       type,
-      lead: { ...formData },
+      submissionId: submissionIdRef.current,
+      lead: {
+        ...formData,
+        phone: phoneValidation.e164 || formData.phone,
+        phoneDialCode,
+        address: addrValidation.normalized,
+        houseNumber: addrValidation.normalized.houseNumber,
+        street: addrValidation.normalized.street,
+        postalCode: addrValidation.normalized.postalCode,
+        city: addrValidation.normalized.city,
+        country: addrValidation.normalized.country,
+      },
       filters: {
         ...filters,
+        annualIncome: isUnemployed ? 0 : (filters.annualIncome ?? 0),
+        hasSecondPillar: isUnemployed ? false : filters.hasSecondPillar,
         savingAmount: monthlyAmount,
         investmentHorizon: duration,
       },
@@ -2490,7 +2609,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
         pillarType: filters.type,
         currentPillar: filters.hasExistingThirdPillar
           ? (filters.existingInsurer || "Oui (Existant)")
-          : "Aucun",
+          : "Non applicable (Aucun 3e pilier existant)",
         bestAssureur: bestResult
           ? {
               name: bestResult.name,
@@ -2509,36 +2628,44 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
   };
 
   const handleModalSendCode = async () => {
-    if (!formData.firstName || !formData.lastName || !formData.email || !formData.phone) {
+    if (!formData.firstName.trim() || !formData.lastName.trim() || !formData.email.trim()) {
       setFormError(ui.errFillRequired);
+      return;
+    }
+    const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
+    if (!phoneCheck.valid || !phoneCheck.e164) {
+      setFormError(phoneCheck.error || "Veuillez saisir un numéro de téléphone international valide.");
+      return;
+    }
+    const addrCheck = validateAddressStructure(address);
+    if (!addrCheck.valid) {
+      setFormError(addrCheck.firstError || "Veuillez renseigner votre adresse postale complète (numéro, rue, code postal, ville, pays).");
       return;
     }
     if (!modalConsentAccepted) {
       setFormError(ui.errConsentRequired);
       return;
     }
+
+    setFormData((p) => ({ ...p, phone: phoneCheck.e164! }));
     setFormError(null);
     setModalIsSendingCode(true);
 
     try {
-      const res = await fetch('/api/send-verification-code', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          email: formData.email, 
-          firstName: formData.firstName, 
-          lastName: formData.lastName, 
-          phone: formData.phone 
-        })
+      const { ok, data } = await dispatchVerificationCode({
+        channel: 'email',
+        email: formData.email,
+        firstName: formData.firstName,
+        lastName: formData.lastName,
+        phone: phoneCheck.e164,
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
+      if (!ok || !data.success) {
         setFormError(data.error || ui.errSendingCode);
         setModalIsSendingCode(false);
         return;
       }
       if (data.verificationToken) setModalVerificationToken(data.verificationToken);
-      
+
       const isDelivered = !!data.emailSent;
       setModalCodeSentByEmail(isDelivered);
       const fallback = data.fallbackCode || data.devCodeNotice || null;
@@ -2549,16 +2676,9 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
         setModalVerificationCodeInput('');
       }
 
-      // Log lead as modal pre-verify with all form fields
-      fetch('/api/submit-lead/', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildLifeLeadPayload('life_pension_modal_pre_verify', { assureur: selectedAssureur }))
-      }).catch(() => {});
-
       setModalIsSendingCode(false);
       setModalVerificationStep('code');
-    } catch(err) {
+    } catch {
       setModalIsSendingCode(false);
       setFormError(ui.errContactServer);
     }
@@ -2573,38 +2693,51 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     setModalIsSendingCode(true);
 
     try {
-      const res = await fetch('/api/verify-code', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: formData.email,
-          code: modalVerificationCodeInput,
-          verificationToken: modalVerificationToken
-        })
+      const { ok, data } = await verifyVerificationCode({
+        channel: 'email',
+        email: formData.email,
+        code: modalVerificationCodeInput,
+        verificationToken: modalVerificationToken,
       });
-      const data = await res.json();
       setModalIsSendingCode(false);
 
-      if (!res.ok || !data.verified) {
+      if (!ok || !data.verified) {
         setFormError(data.error || ui.errIncorrectCode);
         return;
       }
 
-      // Submit verified lead with complete form and filter data
+      setIsEmailVerified(true);
+
+      if (hasSubmittedLeadRef.current) {
+        setFormSubmitted(true);
+        return;
+      }
+
+      // Strictly ONE complete lead email once verified & offer selected
+      setIsSubmittingModal(true);
       try {
-        await fetch('/api/submit-lead/', {
+        const submitRes = await fetch('/api/submit-lead/', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(buildLifeLeadPayload('life_pension', { assureur: selectedAssureur }))
         });
+        const submitData = await submitRes.json();
+        if (!submitRes.ok) {
+          setFormError(submitData.error || "Impossible d'envoyer votre demande. Vérifiez vos coordonnées.");
+          setIsSubmittingModal(false);
+          return;
+        }
+        hasSubmittedLeadRef.current = true;
+        setFormSubmitted(true);
       } catch (err) {
         console.error("[SubmitError]", err);
+        setFormError("Erreur réseau lors de l'envoi de votre demande. Veuillez réessayer.");
+      } finally {
+        setIsSubmittingModal(false);
       }
-
-      setFormSubmitted(true);
-    } catch(err) {
+    } catch {
       setModalIsSendingCode(false);
       setFormError(ui.errVerifyCode);
     }
@@ -2616,6 +2749,30 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     const firstCompany = simulatedResults[0];
     return firstCompany.taxSavingsPerYear * duration;
   }, [simulatedResults, duration]);
+
+  const isNextDisabled = useMemo(() => {
+    if (currentStep === 2) {
+      if (!filters.birthDate || !parsedBirthDateInfo || parsedBirthDateInfo.age < 18 || parsedBirthDateInfo.age > 85) {
+        return true;
+      }
+      if (!filters.gender || !filters.canton) return true;
+      return false;
+    }
+    if (currentStep === 6) {
+      if (filters.earlyWithdrawalReason !== 'none' && (!filters.earlyWithdrawalHorizon || filters.earlyWithdrawalHorizon === 'none')) {
+        return true;
+      }
+      return false;
+    }
+    if (currentStep === 7) {
+      if (filters.hasExistingThirdPillar && !filters.transferType) {
+        return true;
+      }
+      return false;
+    }
+    if (currentStep === 9) return true;
+    return false;
+  }, [currentStep, filters, parsedBirthDateInfo]);
 
   // Next step handler in wizard
   const nextStep = () => {
@@ -2978,8 +3135,10 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                     </p>
                                   )}
                                   {filters.birthDate && parsedBirthDateInfo && (
-                                    <p className="text-[10px] font-bold text-green-600 mt-1">
+                                    <p className={`text-[10px] font-bold mt-1 ${parsedBirthDateInfo.age < 18 || parsedBirthDateInfo.age > 85 ? 'text-red-500' : 'text-green-600'}`}>
                                       {ui.calculatedAge} {parsedBirthDateInfo.age} {ui.yearsOld}
+                                      {parsedBirthDateInfo.age < 18 && " — Âge minimum 18 ans requis pour un 3e pilier."}
+                                      {parsedBirthDateInfo.age > 85 && " — Âge maximum 85 ans pour une souscription."}
                                     </p>
                                   )}
                                   {typedBirthDate.replace(/\D/g, '').length < 8 && (
@@ -3057,6 +3216,11 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                     <option value="independent">{ui.independent}</option>
                                     <option value="unemployed">{ui.unemployed}</option>
                                   </select>
+                                  {filters.employmentStatus === 'unemployed' && filters.type === '3a' && (
+                                    <p className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 mt-1">
+                                      Sans revenu soumis à l&apos;AVS, le Pilier 3a n&apos;est en principe pas déductible. Le Pilier 3b libre reste possible.
+                                    </p>
+                                  )}
                                 </div>
 
                                 <div className="space-y-1">
@@ -3074,10 +3238,15 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                     <span className="absolute left-4 top-1/2 -translate-y-1/2 text-xs font-bold text-fennec-brown/50">CHF</span>
                                     <input 
                                       type="number"
-                                      value={filters.annualIncome || ''}
-                                      onChange={(e) => handleFilterChange('annualIncome', Number(e.target.value))}
-                                      placeholder="Ex: 85'000"
-                                      className="w-full pl-12 pr-4 py-2.5 rounded-xl border border-fennec-cream/80 bg-fennec-cream/5 text-fennec-dark focus:outline-none focus:border-fennec-terracotta font-mono font-bold text-sm"
+                                      min="0"
+                                      disabled={filters.employmentStatus === 'unemployed'}
+                                      value={filters.employmentStatus === 'unemployed' ? 0 : (filters.annualIncome ?? '')}
+                                      onChange={(e) => {
+                                        const val = Number(e.target.value);
+                                        handleFilterChange('annualIncome', val < 0 ? 0 : val);
+                                      }}
+                                      placeholder={filters.employmentStatus === 'unemployed' ? "0 (Sans revenu AVS)" : "Ex: 85'000"}
+                                      className="w-full pl-12 pr-4 py-2.5 rounded-xl border border-fennec-cream/80 bg-fennec-cream/5 text-fennec-dark focus:outline-none focus:border-fennec-terracotta font-mono font-bold text-sm disabled:opacity-50"
                                     />
                                   </div>
                                 </div>
@@ -3093,22 +3262,28 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                       </div>
                                     } />
                                   </div>
-                                  <div className="grid grid-cols-2 gap-2">
-                                    {[true, false].map((val) => (
-                                      <button
-                                        key={String(val)}
-                                        type="button"
-                                        onClick={() => handleFilterChange('hasSecondPillar', val)}
-                                        className={`py-2 rounded-xl border font-bold text-sm text-center transition-all ${
-                                          filters.hasSecondPillar === val
-                                            ? 'bg-fennec-tan text-white border-fennec-tan'
-                                            : 'border-fennec-cream/80 text-fennec-dark bg-white hover:bg-fennec-cream/10'
-                                        }`}
-                                      >
-                                        {val ? ui.yesLabel : ui.noLabel}
-                                      </button>
-                                    ))}
-                                  </div>
+                                  {filters.employmentStatus === 'unemployed' ? (
+                                    <div className="p-2.5 rounded-xl border border-fennec-cream/60 bg-fennec-cream/15 text-[11px] font-medium text-fennec-dark/70">
+                                      Non applicable (pas de caisse de pension LPP active sans activité lucrative).
+                                    </div>
+                                  ) : (
+                                    <div className="grid grid-cols-2 gap-2">
+                                      {[true, false].map((val) => (
+                                        <button
+                                          key={String(val)}
+                                          type="button"
+                                          onClick={() => handleFilterChange('hasSecondPillar', val)}
+                                          className={`py-2 rounded-xl border font-bold text-sm text-center transition-all ${
+                                            filters.hasSecondPillar === val
+                                              ? 'bg-fennec-tan text-white border-fennec-tan'
+                                              : 'border-fennec-cream/80 text-fennec-dark bg-white hover:bg-fennec-cream/10'
+                                          }`}
+                                        >
+                                          {val ? ui.yesLabel : ui.noLabel}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
                                 </div>
                               </div>
                             </div>
@@ -3373,6 +3548,13 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                             </div>
 
                             <div className="space-y-4">
+                              {/* Notice if Pure Savings */}
+                              {filters.productType === 'pure-savings' && (
+                                <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
+                                  Vous avez opté pour une <strong>Épargne pure (0 % d&apos;actions, taux garanti)</strong> : votre profil est automatiquement défini sur <strong>Prudent</strong> sans exposition aux fluctuations boursières.
+                                </div>
+                              )}
+
                               {/* Risk tolerance select */}
                               <div className="space-y-1.5">
                                 <span className="text-[10px] font-bold text-fennec-brown uppercase tracking-wider block">{ui.temperamentLabel}</span>
@@ -3382,48 +3564,54 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                     { id: 'balanced', label: ui.balanced, desc: ui.balancedDesc },
                                     { id: 'dynamic', label: ui.dynamic, desc: ui.dynamicDesc },
                                     { id: 'offensive', label: ui.offensive, desc: ui.offensiveDesc },
-                                  ].map((r) => (
-                                    <button
-                                      key={r.id}
-                                      type="button"
-                                      onClick={() => handleFilterChange('riskTolerance', r.id as any)}
-                                      className={`p-3 rounded-xl border text-left transition-all ${
-                                        filters.riskTolerance === r.id
-                                          ? 'bg-fennec-terracotta text-white border-fennec-terracotta shadow-2xs font-bold'
-                                          : 'border-fennec-cream text-fennec-dark bg-white hover:bg-fennec-cream/15'
-                                      }`}
-                                    >
-                                      <span className="text-xs block font-black">{r.label}</span>
-                                      <span className="text-[10px] block opacity-80 mt-0.5 leading-tight">{r.desc}</span>
-                                    </button>
-                                  ))}
+                                  ].map((r) => {
+                                    const lockedByPureSavings = filters.productType === 'pure-savings' && r.id !== 'prudent';
+                                    return (
+                                      <button
+                                        key={r.id}
+                                        type="button"
+                                        disabled={lockedByPureSavings}
+                                        onClick={() => handleFilterChange('riskTolerance', r.id as any)}
+                                        className={`p-3 rounded-xl border text-left transition-all ${
+                                          filters.riskTolerance === r.id
+                                            ? 'bg-fennec-terracotta text-white border-fennec-terracotta shadow-2xs font-bold'
+                                            : 'border-fennec-cream text-fennec-dark bg-white hover:bg-fennec-cream/15'
+                                        } ${lockedByPureSavings ? 'opacity-40 cursor-not-allowed' : ''}`}
+                                      >
+                                        <span className="text-xs block font-black">{r.label}</span>
+                                        <span className="text-[10px] block opacity-80 mt-0.5 leading-tight">{r.desc}</span>
+                                      </button>
+                                    );
+                                  })}
                                 </div>
                               </div>
 
-                              {/* Reaction to drop */}
-                              <div className="p-4 border border-fennec-cream rounded-2xl space-y-2 bg-fennec-cream/5">
-                                <span className="text-xs font-bold text-fennec-dark block">{ui.marketDropTitle}</span>
-                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                                  {[
-                                    { id: 'sell', label: ui.sellAll },
-                                    { id: 'hold', label: ui.holdWise },
-                                    { id: 'buy', label: ui.buyMore },
-                                  ].map((opt) => (
-                                    <button
-                                      key={opt.id}
-                                      type="button"
-                                      onClick={() => handleFilterChange('reactionToDrop', opt.id as any)}
-                                      className={`py-2 px-1 rounded-xl border text-[10px] font-black text-center transition-all ${
-                                        filters.reactionToDrop === opt.id
-                                          ? 'bg-fennec-dark text-white border-fennec-dark'
-                                          : 'bg-white text-fennec-dark border-fennec-cream'
-                                      }`}
-                                    >
-                                      {opt.label}
-                                    </button>
-                                  ))}
+                              {/* Reaction to drop (only relevant when exposed to market equities) */}
+                              {filters.productType !== 'pure-savings' && (
+                                <div className="p-4 border border-fennec-cream rounded-2xl space-y-2 bg-fennec-cream/5">
+                                  <span className="text-xs font-bold text-fennec-dark block">{ui.marketDropTitle}</span>
+                                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                    {[
+                                      { id: 'sell', label: ui.sellAll },
+                                      { id: 'hold', label: ui.holdWise },
+                                      { id: 'buy', label: ui.buyMore },
+                                    ].map((opt) => (
+                                      <button
+                                        key={opt.id}
+                                        type="button"
+                                        onClick={() => handleFilterChange('reactionToDrop', opt.id as any)}
+                                        className={`py-2 px-1 rounded-xl border text-[10px] font-black text-center transition-all ${
+                                          filters.reactionToDrop === opt.id
+                                            ? 'bg-fennec-dark text-white border-fennec-dark'
+                                            : 'bg-white text-fennec-dark border-fennec-cream'
+                                        }`}
+                                      >
+                                        {opt.label}
+                                      </button>
+                                    ))}
+                                  </div>
                                 </div>
-                              </div>
+                              )}
 
                               {/* ESG selection */}
                               <div className="p-3 border border-fennec-cream/60 rounded-xl flex justify-between items-center">
@@ -3802,17 +3990,16 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                   />
                                 </div>
 
-                                <div className="space-y-1">
-                                  <label className="text-[10px] font-black text-fennec-brown uppercase tracking-wider block">{ui.phoneLabel}</label>
-                                  <input 
-                                    type="tel" 
-                                    required
-                                    placeholder="Ex: 079 123 45 67"
-                                    value={formData.phone}
-                                    onChange={(e) => setFormData(p => ({ ...p, phone: e.target.value }))}
-                                    className="w-full bg-white border border-fennec-cream/80 rounded-xl px-3 py-2 text-xs text-fennec-dark focus:ring-1 focus:ring-fennec-terracotta"
-                                  />
-                                </div>
+                                <StructuredContactFields
+                                  phone={formData.phone}
+                                  phoneDialCode={phoneDialCode}
+                                  onPhoneChange={(val, dial) => {
+                                    setFormData((p) => ({ ...p, phone: val }));
+                                    setPhoneDialCode(dial);
+                                  }}
+                                  address={address}
+                                  onAddressChange={setAddress}
+                                />
 
                                 {/* Mandatory Client Consent */}
                                 <div className="pt-1">
@@ -3840,36 +4027,44 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                   type="button"
                                   disabled={isSendingCode}
                                   onClick={async () => {
-                                    if (!formData.firstName || !formData.lastName || !formData.email || !formData.phone) {
+                                    if (!formData.firstName.trim() || !formData.lastName.trim() || !formData.email.trim()) {
                                       setVerificationError(ui.errFillRequired);
+                                      return;
+                                    }
+                                    const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
+                                    if (!phoneCheck.valid || !phoneCheck.e164) {
+                                      setVerificationError(phoneCheck.error || "Veuillez saisir un numéro de téléphone international valide.");
+                                      return;
+                                    }
+                                    const addrCheck = validateAddressStructure(address);
+                                    if (!addrCheck.valid) {
+                                      setVerificationError(addrCheck.firstError || "Veuillez compléter votre adresse postale (numéro, rue, code postal, ville, pays).");
                                       return;
                                     }
                                     if (!consentAccepted) {
                                       setVerificationError(ui.errConsentRequired);
                                       return;
                                     }
+
+                                    setFormData((p) => ({ ...p, phone: phoneCheck.e164! }));
                                     setVerificationError(null);
                                     setIsSendingCode(true);
-                                    
+
                                     try {
-                                      const res = await fetch('/api/send-verification-code', {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({ 
-                                          email: formData.email, 
-                                          firstName: formData.firstName, 
-                                          lastName: formData.lastName, 
-                                          phone: formData.phone 
-                                        })
+                                      const { ok, data } = await dispatchVerificationCode({
+                                        channel: 'email',
+                                        email: formData.email,
+                                        firstName: formData.firstName,
+                                        lastName: formData.lastName,
+                                        phone: phoneCheck.e164,
                                       });
-                                      const data = await res.json();
-                                      if (!res.ok || !data.success) {
+                                      if (!ok || !data.success) {
                                         setVerificationError(data.error || ui.errSendingCode);
                                         setIsSendingCode(false);
                                         return;
                                       }
                                       if (data.verificationToken) setVerificationToken(data.verificationToken);
-                                      
+
                                       const isDelivered = !!data.emailSent;
                                       setCodeSentByEmail(isDelivered);
                                       const fallback = data.fallbackCode || data.devCodeNotice || null;
@@ -3880,16 +4075,9 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                         setVerificationCodeInput('');
                                       }
 
-                                      // Log lead as pre-verify with complete form data
-                                      fetch('/api/submit-lead/', {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify(buildLifeLeadPayload('life_pre_verify'))
-                                      }).catch(() => {});
-
                                       setIsSendingCode(false);
                                       setVerificationStep('code');
-                                    } catch(e: any) {
+                                    } catch {
                                       setIsSendingCode(false);
                                       setVerificationError(ui.errContactServer);
                                     }
@@ -3977,32 +4165,22 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                     setIsSendingCode(true);
 
                                     try {
-                                      const res = await fetch('/api/verify-code', {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({
-                                          email: formData.email,
-                                          code: verificationCodeInput,
-                                          verificationToken
-                                        })
+                                      const { ok, data } = await verifyVerificationCode({
+                                        channel: 'email',
+                                        email: formData.email,
+                                        code: verificationCodeInput,
+                                        verificationToken,
                                       });
-                                      const data = await res.json();
                                       setIsSendingCode(false);
 
-                                      if (!res.ok || !data.verified) {
+                                      if (!ok || !data.verified) {
                                         setVerificationError(data.error || ui.errIncorrectCode);
                                         return;
                                       }
 
-                                      // Submit final lead log with complete form data
-                                      await fetch('/api/submit-lead/', {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify(buildLifeLeadPayload('life_verified'))
-                                      }).catch(() => {});
-
+                                      setIsEmailVerified(true);
                                       setIsAnalyzing(true);
-                                    } catch(e: any) {
+                                    } catch {
                                       setIsSendingCode(false);
                                       setVerificationError(ui.errVerifyCode);
                                     }
@@ -4024,22 +4202,19 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                     type="button"
                                     disabled={isSendingCode}
                                     onClick={async () => {
+                                      const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
                                       setIsSendingCode(true);
                                       setVerificationError(null);
                                       try {
-                                        const res = await fetch('/api/send-verification-code', {
-                                          method: 'POST',
-                                          headers: { 'Content-Type': 'application/json' },
-                                          body: JSON.stringify({ 
-                                            email: formData.email, 
-                                            firstName: formData.firstName, 
-                                            lastName: formData.lastName, 
-                                            phone: formData.phone 
-                                          })
+                                        const { ok, data } = await dispatchVerificationCode({
+                                          channel: 'email',
+                                          email: formData.email,
+                                          firstName: formData.firstName,
+                                          lastName: formData.lastName,
+                                          phone: phoneCheck.e164 || formData.phone,
                                         });
-                                        const data = await res.json();
                                         setIsSendingCode(false);
-                                        if (res.ok && data.success) {
+                                        if (ok && data.success) {
                                           if (data.verificationToken) setVerificationToken(data.verificationToken);
                                           const isDelivered = !!data.emailSent;
                                           setCodeSentByEmail(isDelivered);
@@ -4101,7 +4276,12 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                         <button
                           type="button"
                           onClick={nextStep}
-                          className="flex items-center text-xs font-bold font-display px-6 py-2.5 rounded-full bg-fennec-dark hover:bg-fennec-terracotta text-white transition-all shadow-sm"
+                          disabled={isNextDisabled}
+                          className={`flex items-center text-xs font-bold font-display px-6 py-2.5 rounded-full transition-all shadow-sm ${
+                            isNextDisabled
+                              ? 'bg-fennec-cream/60 text-fennec-dark/40 cursor-not-allowed'
+                              : 'bg-fennec-dark hover:bg-fennec-terracotta text-white'
+                          }`}
                         >
                           <span>{currentStep === 8 ? ui.verificationStepBtn : ui.continueBtn}</span>
                           <ChevronRight className="w-4 h-4 ml-1.5" />
@@ -4213,7 +4393,14 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                       max="1000"
                       step="50"
                       value={monthlyAmount}
-                      onChange={(e) => setMonthlyAmount(Number(e.target.value))}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setMonthlyAmount(val);
+                        setFilters((prev) => ({
+                          ...prev,
+                          savingAmount: prev.savingFrequency === 'yearly' ? val * 12 : val,
+                        }));
+                      }}
                       className="w-full accent-fennec-terracotta"
                     />
                   </div>
@@ -4229,7 +4416,12 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                       max="45"
                       step="1"
                       value={duration}
-                      onChange={(e) => setDuration(Number(e.target.value))}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        hasEditedDurationRef.current = true;
+                        setDuration(val);
+                        setFilters((prev) => ({ ...prev, investmentHorizon: val }));
+                      }}
                       className="w-full accent-fennec-terracotta"
                     />
                   </div>
@@ -4732,19 +4924,17 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                         />
                       </div>
 
-                      <div className="modal-stagger-item space-y-1.5">
-                        <label className="text-xs font-bold text-fennec-dark block">{ui.phoneLabel}</label>
-                        <input 
-                          type="tel" 
-                          required
-                          placeholder="078 987 65 43"
-                          value={formData.phone}
-                          onChange={(e) => setFormData(prev => ({...prev, phone: e.target.value}))}
-                          onMouseEnter={() => setFenyAdvice(LIFE_ADVICE_MAPS.fr.personal)}
-                          onMouseLeave={() => setFenyAdvice(null)}
-                          onFocus={() => setFenyAdvice(LIFE_ADVICE_MAPS.fr.personal)}
-                          onBlur={() => setFenyAdvice(null)}
-                          className="w-full bg-fennec-cream/5 border border-fennec-cream/70 rounded-xl px-3 py-2 text-base md:text-sm text-fennec-dark focus:outline-none focus:border-fennec-tan font-medium"
+                      <div className="modal-stagger-item">
+                        <StructuredContactFields
+                          compact
+                          phone={formData.phone}
+                          phoneDialCode={phoneDialCode}
+                          onPhoneChange={(val, dial) => {
+                            setFormData((prev) => ({ ...prev, phone: val }));
+                            setPhoneDialCode(dial);
+                          }}
+                          address={address}
+                          onAddressChange={setAddress}
                         />
                       </div>
 
@@ -4883,11 +5073,11 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
 
                       <button
                         type="button"
-                        disabled={modalIsSendingCode}
+                        disabled={modalIsSendingCode || isSubmittingModal}
                         onClick={handleModalVerifyCode}
                         className="w-full py-3.5 bg-fennec-terracotta hover:bg-fennec-dark text-white font-display font-extrabold text-sm rounded-full shadow-md shadow-fennec-terracotta/20 transition-all flex items-center justify-center space-x-2 cursor-pointer"
                       >
-                        {modalIsSendingCode ? (
+                        {modalIsSendingCode || isSubmittingModal ? (
                           <>
                             <svg className="animate-spin h-4 w-4 text-white" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
                             <span>{ui.verifyingBtn}</span>
@@ -4913,7 +5103,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                         </button>
                         <button
                           type="button"
-                          disabled={modalIsSendingCode}
+                          disabled={modalIsSendingCode || isSubmittingModal}
                           onClick={handleModalSendCode}
                           className="text-fennec-terracotta hover:text-fennec-dark underline cursor-pointer"
                         >

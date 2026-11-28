@@ -9,6 +9,18 @@ import crypto from "crypto";
 import { fileURLToPath } from "url";
 import { getInsurerDisplayName, getInsurerModelFallbackName, translateModelNameToFrench, lookupPremium, getAgeCategoryFromYob, getRegionCode, ACTIVE_INSURER_IDS } from "./src/utils/premiumLookupService.js";
 import { resolveZipCode } from "./src/utils/swissZipCodes.js";
+import {
+  validateInternationalPhone,
+  PHONE_VALIDATION_DISCLAIMER_FR,
+} from "./src/utils/phoneValidation.js";
+import {
+  validateAddressStructure,
+  formatAddressFr,
+  getCountryNameFr,
+  ADDRESS_DISCLAIMER_FR,
+  StructuredAddress,
+} from "./src/utils/addressValidation.js";
+import { computeHealthSavings } from "./src/utils/savingsCalculator.js";
 
 // Safe __dirname for both tsx (ESM) and esbuild (CJS bundle)
 const __dirname_resolved = typeof __dirname !== "undefined" 
@@ -102,31 +114,125 @@ app.use((req, res, next) => {
 
 const VERIFICATION_SECRET = process.env.VERIFICATION_SECRET || "fennec-local-dev-secret-change-in-prod";
 
-function signVerificationToken(email: string, code: string, expiresAt: number): string {
-  const payload = `${email}|${code}|${expiresAt}`;
+function signVerificationToken(target: string, code: string, expiresAt: number, channel: "email" | "sms" = "email"): string {
+  const payload = `${channel}|${target}|${code}|${expiresAt}`;
   const sig = crypto.createHmac("sha256", VERIFICATION_SECRET).update(payload).digest("hex");
   return Buffer.from(`${payload}|${sig}`).toString("base64url");
 }
 
-function verifyVerificationToken(token: string): { email: string; code: string; expiresAt: number } | null {
+function verifyVerificationToken(token: string): { channel: "email" | "sms"; target: string; code: string; expiresAt: number } | null {
   try {
     const decoded = Buffer.from(token, "base64url").toString("utf8");
     const parts = decoded.split("|");
-    if (parts.length !== 4) return null;
-    const [email, code, expiresAtStr, sig] = parts;
-    const expiresAt = parseInt(expiresAtStr, 10);
-    const payload = `${email}|${code}|${expiresAt}`;
-    const expectedSig = crypto.createHmac("sha256", VERIFICATION_SECRET).update(payload).digest("hex");
-    if (sig !== expectedSig) return null;
-    if (Date.now() > expiresAt) return null;
-    return { email, code, expiresAt };
+    // Support both new 5-part format (channel|target|code|expiresAt|sig) and legacy 4-part format
+    if (parts.length === 5) {
+      const [channelRaw, target, code, expiresAtStr, sig] = parts;
+      const channel = channelRaw === "sms" ? "sms" : "email";
+      const expiresAt = parseInt(expiresAtStr, 10);
+      const payload = `${channel}|${target}|${code}|${expiresAt}`;
+      const expectedSig = crypto.createHmac("sha256", VERIFICATION_SECRET).update(payload).digest("hex");
+      if (sig !== expectedSig || Date.now() > expiresAt) return null;
+      return { channel, target, code, expiresAt };
+    }
+    if (parts.length === 4) {
+      const [email, code, expiresAtStr, sig] = parts;
+      const expiresAt = parseInt(expiresAtStr, 10);
+      const payload = `${email}|${code}|${expiresAt}`;
+      const expectedSig = crypto.createHmac("sha256", VERIFICATION_SECRET).update(payload).digest("hex");
+      if (sig !== expectedSig || Date.now() > expiresAt) return null;
+      return { channel: "email", target: email, code, expiresAt };
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
 // Legacy in-memory fallback (only used if token not provided — keeps backwards compat)
-const verificationCodes = new Map<string, { code: string; expiresAt: number; phone?: string; firstName?: string; lastName?: string }>();
+const verificationCodes = new Map<string, { code: string; expiresAt: number; channel?: "email" | "sms"; phone?: string; firstName?: string; lastName?: string }>();
+
+// ─── Lead Idempotency & Deduplication Store (bounded for high-volume scale) ──
+const SUBMISSION_TTL_MS = 24 * 60 * 60 * 1000;
+const PROSPECT_DEDUP_TTL_MS = 15 * 60 * 1000;
+const MAX_TRACKED_SUBMISSIONS = 10000;
+const processedSubmissions = new Map<string, { timestamp: number; ttlMs: number; offerKey: string }>();
+const inFlightSubmissions = new Set<string>();
+
+function pruneTrackedSubmissions(now: number) {
+  for (const [k, v] of processedSubmissions.entries()) {
+    if (now - v.timestamp > v.ttlMs) {
+      processedSubmissions.delete(k);
+    }
+  }
+  while (processedSubmissions.size > MAX_TRACKED_SUBMISSIONS) {
+    const oldestKey = processedSubmissions.keys().next().value;
+    if (!oldestKey) break;
+    processedSubmissions.delete(oldestKey);
+  }
+}
+
+// ─── Address Geocoding Cache (bounded, SSRF-safe hardcoded providers) ─────────
+const ADDRESS_CACHE_TTL_MS = 30 * 60 * 1000;
+const addressLookupCache = new Map<string, { timestamp: number; value: any }>();
+
+function getCachedAddressLookup(key: string): any | null {
+  const entry = addressLookupCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.timestamp > ADDRESS_CACHE_TTL_MS) {
+    addressLookupCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCachedAddressLookup(key: string, value: any) {
+  if (addressLookupCache.size > 500) {
+    const oldest = addressLookupCache.keys().next().value;
+    if (oldest) addressLookupCache.delete(oldest);
+  }
+  addressLookupCache.set(key, { timestamp: Date.now(), value });
+}
+
+function normalizeTextMatch(val: string): string {
+  return (val || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function parseGeoAdminAddressLabel(rawHtmlLabel: string): {
+  label: string;
+  street: string;
+  houseNumber: string;
+  postalCode: string;
+  city: string;
+} {
+  const cleanLabel = (rawHtmlLabel || "").replace(/<\/?b>/gi, "").replace(/\s+/g, " ").trim();
+  const match = cleanLabel.match(/^(.+?)\s+(\d+[a-zA-Z]?)\s+(\d{4})\s+(.+)$/);
+  if (match) {
+    return {
+      label: cleanLabel,
+      street: match[1].trim(),
+      houseNumber: match[2].trim(),
+      postalCode: match[3].trim(),
+      city: match[4].trim(),
+    };
+  }
+  const zipMatch = cleanLabel.match(/^(.+?)\s+(\d{4})\s+(.+)$/);
+  if (zipMatch) {
+    return {
+      label: cleanLabel,
+      street: zipMatch[1].trim(),
+      houseNumber: "",
+      postalCode: zipMatch[2].trim(),
+      city: zipMatch[3].trim(),
+    };
+  }
+  return { label: cleanLabel, street: cleanLabel, houseNumber: "", postalCode: "", city: "" };
+}
 
 interface SendEmailOptions {
   to: string;
@@ -389,40 +495,317 @@ function formatBoolFr(val: unknown, trueText = "Oui", falseText = "Non", unsetTe
   return unsetText;
 }
 
-// API endpoint to send real verification code via email
+// ─── Address Autocomplete & Existence Verification Endpoints ─────────────────
+app.get("/api/address/search", async (req, res) => {
+  try {
+    const q = String(req.query.q || "").trim();
+    const country = String(req.query.country || "CH").trim().toUpperCase();
+    if (q.length < 3) {
+      return res.json({ success: true, suggestions: [] });
+    }
+
+    const cacheKey = `search|${country}|${q.toLowerCase()}`;
+    const cached = getCachedAddressLookup(cacheKey);
+    if (cached) {
+      return res.json({ success: true, suggestions: cached, cached: true });
+    }
+
+    const suggestions: Array<{
+      label: string;
+      street: string;
+      houseNumber: string;
+      postalCode: string;
+      city: string;
+      country: string;
+      source: "geoadmin" | "nominatim";
+    }> = [];
+
+    if (country === "CH" || country === "LI") {
+      const geoUrl = `https://api3.geo.admin.ch/rest/services/api/SearchServer?searchText=${encodeURIComponent(q)}&type=locations&origins=address&limit=8`;
+      const upstream = await fetch(geoUrl, { signal: AbortSignal.timeout(5000) });
+      if (upstream.ok) {
+        const payload: any = await upstream.json();
+        const rows = Array.isArray(payload?.results) ? payload.results : [];
+        for (const r of rows) {
+          const rawLabel = r?.attrs?.label || "";
+          const parsed = parseGeoAdminAddressLabel(rawLabel);
+          if (parsed.street && parsed.postalCode) {
+            suggestions.push({
+              ...parsed,
+              country: country === "LI" && parsed.postalCode.startsWith("94") ? "LI" : "CH",
+              source: "geoadmin",
+            });
+          }
+        }
+      }
+    } else {
+      const nomUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=${encodeURIComponent(country.toLowerCase())}&q=${encodeURIComponent(q)}&limit=6`;
+      const upstream = await fetch(nomUrl, {
+        headers: {
+          "User-Agent": "LeFennecMalin-LeadValidator/1.0 (https://www.lefennecmalin.ch)",
+          "Accept-Language": "fr",
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (upstream.ok) {
+        const rows: any[] = await upstream.json();
+        for (const r of Array.isArray(rows) ? rows : []) {
+          const a = r?.address || {};
+          const street = a.road || a.pedestrian || a.residential || a.footway || "";
+          const houseNumber = a.house_number || "";
+          const postalCode = a.postcode || "";
+          const city = a.city || a.town || a.village || a.municipality || "";
+          if (street && postalCode) {
+            suggestions.push({
+              label: [street, houseNumber, postalCode, city].filter(Boolean).join(" "),
+              street,
+              houseNumber,
+              postalCode,
+              city,
+              country,
+              source: "nominatim",
+            });
+          }
+        }
+      }
+    }
+
+    setCachedAddressLookup(cacheKey, suggestions);
+    return res.json({ success: true, suggestions });
+  } catch (err: any) {
+    console.warn("[AddressSearchWarning]", err?.message || err);
+    return res.json({ success: false, suggestions: [], serviceUnavailable: true });
+  }
+});
+
+app.post("/api/address/validate", async (req, res) => {
+  try {
+    const rawAddr: Partial<StructuredAddress> = req.body?.address || req.body || {};
+    const structure = validateAddressStructure(rawAddr);
+    if (!structure.valid) {
+      return res.status(400).json({
+        valid: false,
+        exists: false,
+        error: structure.firstError,
+        errors: structure.errors,
+        disclaimer: ADDRESS_DISCLAIMER_FR,
+      });
+    }
+
+    const norm = structure.normalized;
+    const cacheKey = `validate|${norm.country}|${norm.postalCode}|${normalizeTextMatch(norm.street)}|${norm.houseNumber.toLowerCase()}|${normalizeTextMatch(norm.city)}`;
+    const cached = getCachedAddressLookup(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
+
+    const streetTokens = normalizeTextMatch(norm.street).split(" ").filter((t) => t.length >= 3);
+    const numPrefixMatch = norm.houseNumber.match(/^\d+/);
+    const expectedNumDigits = numPrefixMatch ? numPrefixMatch[0] : norm.houseNumber.toLowerCase();
+
+    if (norm.country === "CH" || norm.country === "LI") {
+      try {
+        const queryText = `${norm.street} ${norm.houseNumber} ${norm.postalCode} ${norm.city}`;
+        const geoUrl = `https://api3.geo.admin.ch/rest/services/api/SearchServer?searchText=${encodeURIComponent(queryText)}&type=locations&origins=address&limit=8`;
+        const upstream = await fetch(geoUrl, { signal: AbortSignal.timeout(5000) });
+        if (!upstream.ok) {
+          throw new Error(`GeoAdmin HTTP ${upstream.status}`);
+        }
+        const payload: any = await upstream.json();
+        const rows = Array.isArray(payload?.results) ? payload.results : [];
+
+        const matchedRow = rows.find((r: any) => {
+          const parsed = parseGeoAdminAddressLabel(r?.attrs?.label || "");
+          if (parsed.postalCode !== norm.postalCode) return false;
+          const normResultStreet = normalizeTextMatch(parsed.street);
+          const streetMatches =
+            streetTokens.length > 0
+              ? streetTokens.some((tok) => normResultStreet.includes(tok))
+              : normResultStreet === normalizeTextMatch(norm.street);
+          const resultNumDigits = (parsed.houseNumber.match(/^\d+/) || [""])[0];
+          const numberMatches =
+            parsed.houseNumber.toLowerCase() === norm.houseNumber.toLowerCase() ||
+            (Boolean(expectedNumDigits) && resultNumDigits === expectedNumDigits);
+          return streetMatches && numberMatches;
+        });
+
+        if (matchedRow) {
+          const parsed = parseGeoAdminAddressLabel(matchedRow.attrs.label || "");
+          const responsePayload = {
+            valid: true,
+            exists: true,
+            source: "geoadmin" as const,
+            formattedLabel: parsed.label,
+            normalizedAddress: {
+              ...norm,
+              street: parsed.street || norm.street,
+              houseNumber: parsed.houseNumber || norm.houseNumber,
+              postalCode: parsed.postalCode || norm.postalCode,
+              city: parsed.city || norm.city,
+              verified: true,
+              verificationSource: "geoadmin",
+              formattedLabel: parsed.label,
+            },
+            disclaimer: ADDRESS_DISCLAIMER_FR,
+          };
+          setCachedAddressLookup(cacheKey, responsePayload);
+          return res.json(responsePayload);
+        }
+
+        const notFoundPayload = {
+          valid: false,
+          exists: false,
+          source: "geoadmin",
+          error: `L’adresse « ${formatAddressFr(norm)} » est introuvable dans le registre officiel. Vérifiez le numéro, la rue, le NPA et la commune.`,
+          disclaimer: ADDRESS_DISCLAIMER_FR,
+        };
+        setCachedAddressLookup(cacheKey, notFoundPayload);
+        return res.json(notFoundPayload);
+      } catch (err: any) {
+        console.warn("[GeoAdminValidateWarning]", err?.message || err);
+        return res.json({
+          valid: true,
+          exists: false,
+          serviceUnavailable: true,
+          source: "structure_only",
+          normalizedAddress: norm,
+          disclaimer: ADDRESS_DISCLAIMER_FR,
+        });
+      }
+    }
+
+    // Neighboring countries (FR, DE, IT, BE, AT, LU) via Nominatim
+    try {
+      const q = `${norm.houseNumber} ${norm.street}, ${norm.postalCode} ${norm.city}`;
+      const nomUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=${encodeURIComponent(norm.country.toLowerCase())}&q=${encodeURIComponent(q)}&limit=5`;
+      const upstream = await fetch(nomUrl, {
+        headers: {
+          "User-Agent": "LeFennecMalin-LeadValidator/1.0 (https://www.lefennecmalin.ch)",
+          "Accept-Language": "fr",
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!upstream.ok) {
+        throw new Error(`Nominatim HTTP ${upstream.status}`);
+      }
+      const rows: any[] = await upstream.json();
+      const matched = (Array.isArray(rows) ? rows : []).find((r) => {
+        const a = r?.address || {};
+        const road = normalizeTextMatch(a.road || a.pedestrian || a.residential || "");
+        const postcode = String(a.postcode || "").trim();
+        const streetMatches =
+          streetTokens.length > 0
+            ? streetTokens.some((tok) => road.includes(tok))
+            : Boolean(road);
+        const postcodeMatches = !postcode || postcode.startsWith(norm.postalCode.slice(0, 3));
+        return streetMatches && postcodeMatches;
+      });
+
+      if (matched) {
+        const a = matched.address || {};
+        const verifiedLabel = [
+          a.road || norm.street,
+          a.house_number || norm.houseNumber,
+          a.postcode || norm.postalCode,
+          a.city || a.town || a.village || norm.city,
+          getCountryNameFr(norm.country),
+        ]
+          .filter(Boolean)
+          .join(", ");
+        const responsePayload = {
+          valid: true,
+          exists: true,
+          source: "nominatim" as const,
+          formattedLabel: verifiedLabel,
+          normalizedAddress: {
+            ...norm,
+            street: a.road || norm.street,
+            houseNumber: a.house_number || norm.houseNumber,
+            postalCode: a.postcode || norm.postalCode,
+            city: a.city || a.town || a.village || norm.city,
+            verified: true,
+            verificationSource: "nominatim",
+            formattedLabel: verifiedLabel,
+          },
+          disclaimer: ADDRESS_DISCLAIMER_FR,
+        };
+        setCachedAddressLookup(cacheKey, responsePayload);
+        return res.json(responsePayload);
+      }
+
+      const notFoundPayload = {
+        valid: false,
+        exists: false,
+        source: "nominatim",
+        error: `L’adresse « ${formatAddressFr(norm)} » n’a pas pu être localisée. Vérifiez la rue, le numéro et le code postal.`,
+        disclaimer: ADDRESS_DISCLAIMER_FR,
+      };
+      setCachedAddressLookup(cacheKey, notFoundPayload);
+      return res.json(notFoundPayload);
+    } catch (err: any) {
+      console.warn("[NominatimValidateWarning]", err?.message || err);
+      return res.json({
+        valid: true,
+        exists: false,
+        serviceUnavailable: true,
+        source: "structure_only",
+        normalizedAddress: norm,
+        disclaimer: ADDRESS_DISCLAIMER_FR,
+      });
+    }
+  } catch (error: any) {
+    console.error("[AddressValidateError]", error);
+    return res.status(500).json({ valid: false, error: "Erreur lors de la validation de l'adresse." });
+  }
+});
+
+// API endpoint to send verification code (channel-ready architecture: 'email' active, 'sms' staged)
 app.post("/api/send-verification-code", async (req, res) => {
   try {
-    const { email, firstName, lastName, phone } = req.body;
+    const { email, firstName, lastName, phone, phoneDialCode } = req.body;
+    const channel: "email" | "sms" = req.body?.channel === "sms" ? "sms" : "email";
+
+    if (phone) {
+      const phoneCheck = validateInternationalPhone(String(phone), phoneDialCode ? String(phoneDialCode) : undefined);
+      if (!phoneCheck.valid) {
+        return res.status(400).json({ error: phoneCheck.error, field: "phone", code: "INVALID_PHONE" });
+      }
+    }
+
+    if (channel === "sms") {
+      return res.status(501).json({
+        success: false,
+        channel: "sms",
+        code: "SMS_NOT_ACTIVATED",
+        error: "La vérification par SMS sera activée prochainement (service SMS payant non activé). Veuillez utiliser la vérification par e-mail.",
+      });
+    }
 
     if (!email || typeof email !== "string" || !email.includes("@")) {
       return res.status(400).json({ error: "Adresse e-mail valide requise." });
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    
-    // Generate random 4-digit code
     const generatedCode = Math.floor(1000 + Math.random() * 9000).toString();
     const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes expiry
 
-    // Store in-memory (works for long-running servers)
     verificationCodes.set(cleanEmail, {
       code: generatedCode,
       expiresAt,
+      channel: "email",
       phone,
       firstName,
       lastName
     });
 
-    // Also create a signed token (works across serverless instances)
-    const verificationToken = signVerificationToken(cleanEmail, generatedCode, expiresAt);
+    const verificationToken = signVerificationToken(cleanEmail, generatedCode, expiresAt, "email");
 
-    // Get logo data
     const logoData = getLogoData();
     const logoImgSrc = logoData ? "cid:fenneclogo" : "https://www.lefennecmalin.ch/fennec-logo.jpg";
 
     const safeFirstName = escapeHtml(firstName || "");
     const subject = sanitizeHeader(`🔒 Votre code de sécurité Le Fennec Malin : ${generatedCode}`);
-    const textBody = `Bonjour ${firstName || ''},\n\nVotre code de vérification pour accéder à votre comparatif d'assurances est : ${generatedCode}\n\nCe code est valable pendant 10 minutes.\n\nCordialement,\nL'équipe Le Fennec Malin`;
+    const textBody = `Bonjour ${firstName || ""},\n\nVotre code de vérification pour accéder à votre comparatif d'assurances est : ${generatedCode}\n\nCe code est valable pendant 10 minutes.\n\nCordialement,\nL'équipe Le Fennec Malin`;
     const htmlBody = `
       <div style="font-family: Arial, Helvetica, sans-serif; padding: 0; color: #2F2921; max-width: 500px; border: 1px solid #ECE1D4; border-radius: 16px; background-color: #FCFAF8; margin: 0 auto; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
         <div style="background-color: #2F2921; color: #FFFFFF; padding: 20px; text-align: center; border-bottom: 3px solid #D36D53;">
@@ -460,15 +843,16 @@ app.post("/api/send-verification-code", async (req, res) => {
       attachments
     });
 
-    console.log(`[Verification] Email to ${cleanEmail}: ${emailResult.sent ? "SENT via " + emailResult.provider : "NOT SENT (" + (emailResult.reason || "") + ": " + (emailResult.error || "") + ")"}. Verification code: ${generatedCode}`);
+    console.log(`[Verification/email] To ${cleanEmail}: ${emailResult.sent ? "SENT via " + emailResult.provider : "NOT SENT (" + (emailResult.reason || "") + ")"}.`);
 
-    return res.json({ 
-      success: true, 
+    return res.json({
+      success: true,
+      channel: "email",
       emailSent: emailResult.sent,
       emailProvider: emailResult.provider,
       emailError: emailResult.sent ? undefined : emailResult.error,
       deliveryStatus: emailResult.sent ? "sent" : (emailResult.reason || "not_configured"),
-      message: emailResult.sent 
+      message: emailResult.sent
         ? `Code de vérification envoyé à ${cleanEmail}`
         : (emailResult.reason === "SMTP_NOT_CONFIGURED"
             ? `Serveur SMTP non configuré (mode démonstration). Utilisez le code de secours ci-dessous pour continuer.`
@@ -483,93 +867,164 @@ app.post("/api/send-verification-code", async (req, res) => {
   }
 });
 
-// API endpoint to verify code
+// API endpoint to verify code (supports channel 'email' active and 'sms' staged)
 app.post("/api/verify-code", async (req, res) => {
   try {
-    const { email, code, verificationToken } = req.body;
+    const { email, phone, code, verificationToken } = req.body;
+    const channel: "email" | "sms" = req.body?.channel === "sms" ? "sms" : "email";
+    const targetRaw = channel === "sms" ? phone : email;
 
-    if (!email || !code) {
-      return res.status(400).json({ error: "L'adresse e-mail et le code sont obligatoires." });
+    if (!targetRaw || !code) {
+      return res.status(400).json({ error: "La coordonnée de contact et le code sont obligatoires." });
     }
 
-    const cleanEmail = String(email).trim().toLowerCase();
+    const cleanTarget = String(targetRaw).trim().toLowerCase();
     const cleanCode = String(code).trim();
 
-    // Primary: verify via signed token (works on serverless — no shared state needed)
     if (verificationToken) {
       const tokenData = verifyVerificationToken(String(verificationToken));
       if (!tokenData) {
         return res.status(400).json({ success: false, error: "Ce code a expiré ou est invalide. Veuillez demander un nouveau code." });
       }
-      if (tokenData.email !== cleanEmail) {
-        return res.status(400).json({ success: false, error: "L'adresse e-mail ne correspond pas." });
+      if (tokenData.target !== cleanTarget) {
+        return res.status(400).json({ success: false, error: "L'adresse e-mail ou le contact ne correspond pas." });
       }
       if (tokenData.code !== cleanCode) {
-        return res.status(400).json({ success: false, error: "Code de vérification incorrect. Veuillez vérifier votre e-mail." });
+        return res.status(400).json({ success: false, error: "Code de vérification incorrect. Veuillez vérifier votre saisie." });
       }
-      return res.json({ success: true, verified: true });
+      return res.json({ success: true, verified: true, channel: tokenData.channel });
     }
 
-    // Fallback: in-memory map (works on long-running servers)
-    const record = verificationCodes.get(cleanEmail);
-
+    const record = verificationCodes.get(cleanTarget);
     if (!record) {
-      return res.status(400).json({ 
-        success: false, 
-        error: "Aucun code trouvé pour cet e-mail. Veuillez demander un nouveau code." 
+      return res.status(400).json({
+        success: false,
+        error: "Aucun code trouvé pour ce contact. Veuillez demander un nouveau code."
       });
     }
 
     if (Date.now() > record.expiresAt) {
-      verificationCodes.delete(cleanEmail);
-      return res.status(400).json({ 
-        success: false, 
-        error: "Ce code a expiré. Veuillez cliquer sur 'Recevoir mon code' à nouveau." 
+      verificationCodes.delete(cleanTarget);
+      return res.status(400).json({
+        success: false,
+        error: "Ce code a expiré. Veuillez cliquer sur 'Recevoir mon code' à nouveau."
       });
     }
 
     if (record.code !== cleanCode) {
-      return res.status(400).json({ 
-        success: false, 
-        error: "Code de vérification incorrect. Veuillez vérifier votre e-mail." 
+      return res.status(400).json({
+        success: false,
+        error: "Code de vérification incorrect. Veuillez vérifier votre e-mail."
       });
     }
 
-    verificationCodes.delete(cleanEmail);
-    return res.json({ success: true, verified: true });
+    verificationCodes.delete(cleanTarget);
+    return res.json({ success: true, verified: true, channel });
   } catch (error: any) {
     console.error("[VerifyCodeError]", error);
     return res.status(500).json({ error: error.message || "Erreur lors de la vérification du code." });
   }
 });
 
-// API endpoint for form lead submission
+// API endpoint for form lead submission (Strictly ONE admin email per completed lead)
 app.post("/api/submit-lead", async (req, res) => {
+  const trackedKeys: string[] = [];
   try {
-    const { type, lead, filters, caisse, details, assureur } = req.body;
-    
-    if (!lead || !lead.firstName || !lead.lastName || !lead.email || !lead.phone) {
-      return res.status(400).json({ error: "Missing required lead contact fields." });
+    const { type, lead, filters, caisse, details, assureur, submissionId } = req.body || {};
+
+    // Never send intermediate step emails (one email per lead once final report is ready)
+    if (typeof type === "string" && type.includes("pre_verify")) {
+      return res.json({
+        success: true,
+        emailSent: false,
+        skippedIntermediate: true,
+        message: "Étape intermédiaire ignorée : un seul e-mail complet est envoyé à la finalisation."
+      });
     }
 
-    const primaryAdminEmail = "lefennecmalin@gmail.com";
-    const envRecipient = process.env.LEAD_RECIPIENT_EMAIL?.trim();
-    const adminRecipients = Array.from(
-      new Set([primaryAdminEmail, ...(envRecipient && envRecipient.includes("@") ? [envRecipient] : [])])
-    );
-    const recipientEmail = primaryAdminEmail;
+    if (!lead || !lead.firstName || !lead.lastName || !lead.email || !lead.phone) {
+      return res.status(400).json({
+        error: "Les champs obligatoires (prénom, nom, e-mail, téléphone international) sont requis."
+      });
+    }
 
+    const cleanEmail = String(lead.email).trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: "Veuillez saisir une adresse e-mail valide.", field: "email" });
+    }
+
+    // 1. Validate international phone format strictly (libphonenumber-js/max)
+    const phoneCheck = validateInternationalPhone(
+      String(lead.phone),
+      lead.phoneDialCode ? String(lead.phoneDialCode) : undefined
+    );
+    if (!phoneCheck.valid || !phoneCheck.e164) {
+      return res.status(400).json({
+        error: phoneCheck.error || "Numéro de téléphone invalide.",
+        field: "phone",
+        code: "INVALID_PHONE"
+      });
+    }
+
+    // 2. Validate complete 5-part structured address (never invent missing fields)
+    const rawAddressInput: Partial<StructuredAddress> = lead.address && typeof lead.address === "object"
+      ? lead.address
+      : {
+          houseNumber: lead.houseNumber || "",
+          street: lead.street || "",
+          postalCode: lead.postalCode || lead.zipCode || filters?.zipCode || filters?.npa || "",
+          city: lead.city || lead.commune || filters?.commune || "",
+          country: lead.country || "CH",
+        };
+    const addrCheck = validateAddressStructure(rawAddressInput);
+    if (!addrCheck.valid) {
+      return res.status(400).json({
+        error: addrCheck.firstError || "Adresse postale complète obligatoire (numéro, rue, code postal, ville, pays).",
+        field: "address",
+        errors: addrCheck.errors,
+        code: "INVALID_ADDRESS"
+      });
+    }
+
+    // 3. Idempotency & Duplicate Prevention
     const isHealth = typeof type === "string" && type.startsWith("health");
+    const domainTag = isHealth ? "health" : "life";
+    const selectedOfferKey = String(
+      caisse?.id || caisse?.name || assureur?.id || assureur?.name || "simulation"
+    ).trim().toLowerCase();
+
+    const now = Date.now();
+    pruneTrackedSubmissions(now);
+
+    const explicitSubKey = submissionId ? `sub:${String(submissionId).trim()}` : null;
+    const prospectDedupKey = `prospect:${domainTag}:${cleanEmail}:${phoneCheck.e164}:${selectedOfferKey}`;
+
+    if (
+      (explicitSubKey && (processedSubmissions.has(explicitSubKey) || inFlightSubmissions.has(explicitSubKey))) ||
+      processedSubmissions.has(prospectDedupKey) ||
+      inFlightSubmissions.has(prospectDedupKey)
+    ) {
+      return res.json({
+        success: true,
+        duplicatePrevented: true,
+        emailSent: false,
+        emailsDispatchedCount: 0,
+        message: "Notification déjà envoyée pour ce prospect (doublon évité)."
+      });
+    }
+
+    if (explicitSubKey) trackedKeys.push(explicitSubKey);
+    trackedKeys.push(prospectDedupKey);
+    for (const k of trackedKeys) inFlightSubmissions.add(k);
+
+    const primaryAdminEmail = process.env.LEAD_RECIPIENT_EMAIL?.trim() || "lefennecmalin@gmail.com";
     const isPlanSelected = typeof type === "string" && (type.includes("plan_selected") || type === "health" || type === "life_pension");
     const isVerified = typeof type === "string" && (type.includes("verified") || isPlanSelected);
-    const isPreVerify = typeof type === "string" && type.includes("pre_verify");
-    const leadStatusLabel = isPreVerify
-      ? "⏳ PRÉ-VÉRIFICATION (En attente code e-mail)"
-      : isPlanSelected
-        ? "🎯 PLAN CHOISI PAR LE CLIENT (DEMANDE COMPLÈTE)"
-        : isVerified
-          ? "✅ LEAD VÉRIFIÉ / DEMANDE COMPLÈTE"
-          : "🔥 NOUVELLE DEMANDE";
+    const leadStatusLabel = isPlanSelected
+      ? "🎯 OFFRE CHOISIE PAR LE CLIENT — DOSSIER COMPLET"
+      : isVerified
+        ? "✅ LEAD VÉRIFIÉ — DOSSIER COMPLET"
+        : "🔥 NOUVELLE DEMANDE COMPLÈTE";
 
     const logoData = getLogoData();
     const logoImgSrc = logoData ? "cid:fenneclogo" : "https://www.lefennecmalin.ch/fennec-logo.jpg";
@@ -579,14 +1034,29 @@ app.post("/api/submit-lead", async (req, res) => {
       lead.timeSlot === "lunch" ? "Midi (12h - 14h)" :
       lead.timeSlot === "afternoon" ? "Après-midi (14h - 17h)" :
       lead.timeSlot === "evening" ? "Soir (17h - 20h)" :
-      lead.timeSlot === "anytime" ? "N'importe quand" :
-      lead.timeSlot ? String(lead.timeSlot) : "N'importe quand";
+      lead.timeSlot === "anytime" ? "À tout moment" :
+      "À tout moment";
 
-    const langLabel = details?.language ? String(details.language).toUpperCase() : "FR";
+    const langMap: Record<string, string> = {
+      fr: "Français",
+      de: "Allemand",
+      it: "Italien",
+      en: "Anglais",
+      es: "Espagnol",
+      pt: "Portugais"
+    };
+    const langCode = String(details?.language || "fr").toLowerCase();
+    const langLabel = langMap[langCode] || "Français";
+
+    const phoneDisplayFull = `${phoneCheck.international} (${phoneCheck.e164}) — ${phoneCheck.countryNameFr}`;
+    const addressDisplayFull = formatAddressFr(addrCheck.normalized);
+    const addressCountryFr = getCountryNameFr(addrCheck.normalized.country);
+    const addressVerificationNote = addrCheck.normalized.verified
+      ? `Lieu vérifié via ${addrCheck.normalized.verificationSource === "geoadmin" ? "Registre officiel suisse GeoAdmin" : "OpenStreetMap"}`
+      : "Structure postale validée (pays et format)";
+
     const safeFirstName = escapeHtml(lead.firstName);
-    const safeLastName = escapeHtml(lead.lastName);
-    const safeEmail = escapeHtml(lead.email);
-    const safePhone = escapeHtml(lead.phone);
+    const safePhone = escapeHtml(phoneCheck.international || phoneCheck.e164);
     const safeTimeSlot = escapeHtml(timeSlotLabel);
 
     let subject = "";
@@ -606,37 +1076,6 @@ app.post("/api/submit-lead", async (req, res) => {
     const renderTextRows = (rows: Array<[string, string]>) =>
       rows.map(([label, val]) => `${label} : ${val}`).join("\n");
 
-    const buildAllFieldsRows = (): Array<[string, string, boolean?]> => {
-      const rows: Array<[string, string, boolean?]> = [];
-      const pushFlat = (prefix: string, obj: any) => {
-        if (!obj || typeof obj !== "object") return;
-        for (const [k, v] of Object.entries(obj)) {
-          if (v === undefined || v === null || v === "") continue;
-          if (k === "topOffers" && Array.isArray(v)) {
-            rows.push([
-              `${prefix}.topOffers`,
-              v.map((o: any, idx: number) => `#${idx + 1} ${o.name || o.insurerName || "?"}: ${o.computedPremium !== undefined ? `CHF ${Number(o.computedPremium).toFixed(2)}/mois` : o.expectedSum !== undefined ? `CHF ${Number(o.expectedSum).toLocaleString("fr-CH")}` : ""}`).join(" | ")
-            ]);
-          } else if (Array.isArray(v)) {
-            rows.push([`${prefix}.${k}`, v.map((item) => (typeof item === "object" ? JSON.stringify(item) : String(item))).join(", ")]);
-          } else if (typeof v === "object") {
-            pushFlat(`${prefix}.${k}`, v);
-          } else if (typeof v === "boolean") {
-            rows.push([`${prefix}.${k}`, v ? "Oui" : "Non"]);
-          } else {
-            rows.push([`${prefix}.${k}`, String(v)]);
-          }
-        }
-      };
-      pushFlat("lead", lead);
-      pushFlat("filters", filters);
-      pushFlat("details", details);
-      if (caisse) pushFlat("caisse", caisse);
-      if (assureur) pushFlat("assureur", assureur);
-      return rows;
-    };
-    const allRawFieldRows = buildAllFieldsRows();
-
     if (isHealth) {
       const ageCatLabel =
         filters?.ageCategory === "adult" ? "Adulte (26 ans et +)" :
@@ -652,7 +1091,7 @@ app.post("/api/submit-lead", async (req, res) => {
         filters?.nationality === "swiss" ? "Nationalité suisse" :
         filters?.nationality === "permis-c" ? "Permis C (Établissement)" :
         filters?.nationality === "permis-b" ? "Permis B (Séjour)" :
-        filters?.nationality === "other" ? "Autre permis / Frontaliers" : "Non renseignée";
+        filters?.nationality === "other" ? "Autre permis / Frontalier" : "Non renseignée";
 
       const householdLabel =
         filters?.householdSize === "single" ? "Personne seule" :
@@ -672,19 +1111,20 @@ app.post("/api/submit-lead", async (req, res) => {
         ? selectedModelsArr.join(", ")
         : (modelNamesMap[filters?.model] || "Tous les modèles");
 
+      const sortByMap: Record<string, string> = {
+        price: "Prix le plus bas",
+        rating: "Note de satisfaction client",
+        popularity: "Popularité de la caisse"
+      };
+      const sortByLabel = sortByMap[filters?.sortBy] || "Prix le plus bas";
+
       const accidentExcluded = filters?.accidentCoverage === false || filters?.accident === false;
       const accidentLabel = accidentExcluded ? "Exclue (Sans accident — couvert via employeur)" : "Incluse (Avec accident)";
 
-      const npaVal = filters?.zipCode || filters?.npa || lead.zipCode || "";
-      const communeVal = filters?.commune || details?.selectedLocality || lead.commune || "";
+      const npaVal = filters?.zipCode || filters?.npa || addrCheck.normalized.postalCode || "";
+      const communeVal = filters?.commune || details?.selectedLocality || addrCheck.normalized.city || "";
       const zoneVal = filters?.zone ? `Région ${filters.zone}` : (details?.selectedRegionCode ? `Région ${details.selectedRegionCode}` : "");
       const npaDisplay = [npaVal, communeVal, zoneVal ? `(${zoneVal})` : ""].filter(Boolean).join(" ") || "Non renseigné";
-
-      const fullAddress = [
-        lead.street && lead.houseNumber ? `${lead.street} ${lead.houseNumber}` : lead.street || null,
-        [npaVal, communeVal].filter(Boolean).join(" ") || null,
-        filters?.canton ? `Canton ${filters.canton}` : null
-      ].filter(Boolean).join(", ") || "Non spécifiée";
 
       const birthDateRaw = filters?.birthDate || lead.birthDate;
       const computedAge = computeAgeFromBirthDate(birthDateRaw);
@@ -700,22 +1140,39 @@ app.post("/api/submit-lead", async (req, res) => {
             ? `Année ${filters?.yearOfBirth || lead.birthYear}${finalAge !== null ? ` (${finalAge} ans)` : ""}`
             : (finalAge !== null ? `${finalAge} ans` : "Non spécifiée"));
 
-      // Current insurance
-      const hasCurrentLabel = formatBoolFr(filters?.hasCurrentInsurer, "Oui, déjà assuré(e)", "Non (nouvelle affiliation / arrivée en Suisse)");
-      const currentCaisseName = filters?.currentCaisseName || filters?.currentCaisse || lead.currentCaisse || (filters?.currentInsurerId ? `ID ${filters.currentInsurerId}` : "Non renseignée");
-      const rawCurrentPrem = filters?.currentPremium ?? details?.currentPremiumInput;
-      const currentPrem = rawCurrentPrem !== undefined && rawCurrentPrem !== null && Number(rawCurrentPrem) > 0 ? Number(rawCurrentPrem) : null;
-      const yearsLabel =
-        filters?.yearsWithCurrent === 1 ? "Moins de 2 ans" :
-        filters?.yearsWithCurrent === 3 ? "2 à 5 ans" :
-        filters?.yearsWithCurrent === 5 ? "Plus de 5 ans" :
-        filters?.yearsWithCurrent ? `${filters.yearsWithCurrent} an(s)` : "Non renseignée";
-      const termLabel =
-        filters?.terminationOption === "december" ? "Pour le 1er janvier (résiliation avant fin nov.)" :
-        filters?.terminationOption === "june" ? "Pour le 1er juillet (franchise 300.- / standard)" :
-        filters?.terminationOption === "unknown" ? "À vérifier avec un conseiller" : "Non renseignée";
+      // Strict Section 2 conditional consistency: if hasCurrentInsurer === false, current insurer fields are N/A
+      const hasCurrentInsurer = filters?.hasCurrentInsurer;
+      const isNewArrival = hasCurrentInsurer === false;
+      const hasCurrentLabel = formatBoolFr(
+        hasCurrentInsurer,
+        "Oui, déjà assuré(e) en Suisse",
+        "Non, nouvelle arrivée / affiliation en Suisse"
+      );
 
-      // Supplementary (LCA)
+      const currentCaisseName = isNewArrival
+        ? "Non applicable (nouvelle affiliation en Suisse)"
+        : (filters?.currentCaisseName || filters?.currentCaisse || lead.currentCaisse || "Non renseignée");
+
+      const rawCurrentPrem = !isNewArrival ? (filters?.currentPremium ?? details?.currentPremiumInput) : null;
+      const currentPrem = rawCurrentPrem !== undefined && rawCurrentPrem !== null && Number(rawCurrentPrem) > 0
+        ? Number(rawCurrentPrem)
+        : null;
+
+      const yearsLabel = isNewArrival
+        ? "Non applicable (nouvelle affiliation)"
+        : filters?.yearsWithCurrent === 1 ? "Moins de 2 ans"
+        : filters?.yearsWithCurrent === 3 ? "2 à 5 ans"
+        : filters?.yearsWithCurrent === 5 ? "Plus de 5 ans"
+        : filters?.yearsWithCurrent ? `${filters.yearsWithCurrent} an(s)` : "Non renseignée";
+
+      const termLabel = isNewArrival
+        ? "Non applicable (nouvelle affiliation)"
+        : filters?.terminationOption === "december" ? "Pour le 1er janvier (résiliation avant fin nov.)"
+        : filters?.terminationOption === "june" ? "Pour le 1er juillet (franchise CHF 300.- / standard)"
+        : filters?.terminationOption === "unknown" ? "À vérifier avec un conseiller" : "Non renseignée";
+
+      // Supplementary (LCA) & conditional health questions
+      const noSuppRequested = filters?.supplementaryType === "none";
       const suppLevelMap: Record<string, string> = {
         none: "Aucune (LAMal de base uniquement)",
         essential: "Essentielle (Ambulatoire / Prévention)",
@@ -729,25 +1186,31 @@ app.post("/api/submit-lead", async (req, res) => {
         "semi-private": "Division semi-privée (Chambre à 2 lits)",
         private: "Division privée (Chambre individuelle)"
       };
-      const hospitalLabel = hospitalMap[filters?.hospitalDivision] || "Non précisée";
+      const hospitalLabel = noSuppRequested
+        ? "Non applicable (LAMal de base uniquement)"
+        : (hospitalMap[filters?.hospitalDivision] || "Non précisée");
+
       const suppNeedsList: string[] = [];
-      if (filters?.hasAlternativeMedicine) suppNeedsList.push("Médecines douces / alternatives");
-      if (filters?.hasDental) suppNeedsList.push("Soins dentaires / orthodontie");
-      if (filters?.hasRiskySports) suppNeedsList.push("Sports à risque / montagne");
-      if (filters?.hasFrequentTravel) suppNeedsList.push("Voyages fréquents / étranger");
-      if (filters?.isExpecting) suppNeedsList.push("Maternité / grossesse prévue");
-      if (Array.isArray(filters?.supplementaryInsurances)) {
-        for (const item of filters.supplementaryInsurances) {
-          if (!suppNeedsList.includes(item)) suppNeedsList.push(item);
+      if (!noSuppRequested) {
+        if (filters?.hasAlternativeMedicine) suppNeedsList.push("Médecines douces / alternatives");
+        if (filters?.hasDental) suppNeedsList.push("Soins dentaires / orthodontie");
+        if (filters?.hasRiskySports) suppNeedsList.push("Sports à risque / montagne");
+        if (filters?.hasFrequentTravel) suppNeedsList.push("Voyages fréquents / étranger");
+        if (filters?.isExpecting && filters?.gender !== "M") suppNeedsList.push("Maternité / grossesse prévue");
+        if (Array.isArray(filters?.supplementaryInsurances)) {
+          for (const item of filters.supplementaryInsurances) {
+            if (!suppNeedsList.includes(item)) suppNeedsList.push(item);
+          }
         }
       }
-      const suppNeedsDisplay = suppNeedsList.length > 0 ? suppNeedsList.join(", ") : "Aucun besoin spécifique coché";
+      const suppNeedsDisplay = noSuppRequested
+        ? "Non applicable (aucune complémentaire demandée)"
+        : (suppNeedsList.length > 0 ? suppNeedsList.join(", ") : "Aucun besoin spécifique coché");
 
-      // Health & Service preferences
       const servicePrefMap: Record<string, string> = {
-        online: "100% digital / application mobile",
+        online: "100% numérique / application mobile",
         human: "Conseiller dédié / agence locale",
-        hybrid: "Hybride (digital + contact humain)"
+        hybrid: "Hybride (numérique + contact humain)"
       };
       const serviceImpMap: Record<string, string> = {
         low: "Secondaire (prix prioritaire)",
@@ -765,94 +1228,104 @@ app.post("/api/submit-lead", async (req, res) => {
       const computedPrem = effectiveCaisse?.computedPremium !== undefined && effectiveCaisse?.computedPremium !== null ? Number(effectiveCaisse.computedPremium) : null;
       const rawGrossPrem = effectiveCaisse?.rawPremium !== undefined && effectiveCaisse?.rawPremium !== null ? Number(effectiveCaisse.rawPremium) : null;
 
-      let monthlySavingsStr = details?.estimatedMonthlySavings ? `CHF ${Number(details.estimatedMonthlySavings).toFixed(2)} / mois` : "À valider avec conseiller";
-      let annualSavingsStr = details?.estimatedAnnualSavings ? `CHF ${Number(details.estimatedAnnualSavings).toFixed(2)} / an` : "À valider avec conseiller";
-      if (currentPrem && computedPrem && currentPrem > computedPrem) {
-        monthlySavingsStr = `CHF ${(currentPrem - computedPrem).toFixed(2)} / mois`;
-        annualSavingsStr = `CHF ${((currentPrem - computedPrem) * 12).toFixed(2)} / an`;
-      }
+      // Authoritative shared savings calculator — NEVER invents figures
+      const savingsResult = computeHealthSavings({
+        hasCurrentInsurer,
+        userProvidedCurrentPremium: details?.userHasEditedCurrentPremium === false ? false : Boolean(currentPrem),
+        currentPremium: currentPrem,
+        proposedPremium: computedPrem
+      });
+
+      const monthlySavingsStr = savingsResult.monthlyDisplayFr;
+      const annualSavingsStr = savingsResult.annualDisplayFr;
+
+      const offerModelFr =
+        effectiveCaisse?.realModelName ||
+        (effectiveCaisse?.modelType ? (modelNamesMap[effectiveCaisse.modelType] || effectiveCaisse.modelType) : null) ||
+        modelLabel;
 
       const healthPriorityRows: Array<[string, string, boolean?]> = [
-        [caisse ? "🎯 Offre sélectionnée" : "Meilleure offre (#1)", `${effectiveCaisse?.name || "Simulation générale"}${effectiveCaisse?.realModelName ? ` — ${effectiveCaisse.realModelName}` : ""}`, true],
+        [caisse ? "🎯 Offre sélectionnée" : "Meilleure offre (#1)", `${effectiveCaisse?.name || "Simulation générale"}${offerModelFr ? ` — ${offerModelFr}` : ""}`, true],
         ["Prime nette mensuelle", computedPrem ? `CHF ${computedPrem.toFixed(2)} / mois` : "À calculer", true],
         ["Nom & Prénom", `${lead.firstName} ${lead.lastName}`, true],
-        ["Numéro de téléphone", lead.phone, true],
-        ["Âge du client", `${ageLabel}${birthDateRaw ? ` (né(e) le ${formatDateCH(birthDateRaw)})` : ""}`, true],
-        ["Adresse E-mail", lead.email, true],
-        ["Canton / NPA / Franchise", `${filters?.canton || "N/A"} — ${npaDisplay} — Franchise CHF ${filters?.franchise ?? "300"}.-`]
+        ["Téléphone (E.164)", phoneDisplayFull, true],
+        ["Âge du prospect", `${ageLabel}${birthDateRaw ? ` (né(e) le ${formatDateCH(birthDateRaw)})` : ""}`, true],
+        ["Adresse e-mail", cleanEmail, true],
+        ["Adresse de domicile", addressDisplayFull, true],
+        ["Canton / NPA / Franchise", `${filters?.canton || "Non renseigné"} — ${npaDisplay} — Franchise CHF ${filters?.franchise ?? "300"}.-`]
       ];
 
       const personalRows: Array<[string, string, boolean?]> = [
         ["Prénom & Nom", `${lead.firstName} ${lead.lastName}`, true],
-        ["Téléphone Mobile", lead.phone, true],
-        ["Adresse E-mail", lead.email, true],
+        ["Téléphone (format international)", phoneDisplayFull, true],
+        ["Vérification du format téléphone", PHONE_VALIDATION_DISCLAIMER_FR],
+        ["Adresse e-mail", cleanEmail, true],
+        ["Adresse complète", addressDisplayFull, true],
+        ["Détail de l'adresse", `N° ${addrCheck.normalized.houseNumber}, ${addrCheck.normalized.street}, ${addrCheck.normalized.postalCode} ${addrCheck.normalized.city}, ${addressCountryFr}`],
+        ["Statut vérification adresse", `${addressVerificationNote}. ${ADDRESS_DISCLAIMER_FR}`],
         ["Âge", ageLabel, true],
         ["Date de naissance", birthDateDisplay],
-        ["Date saisie (JJ.MM.AAAA)", details?.typedBirthDate || formatDateCH(birthDateRaw)],
         ["Créneau de rappel", timeSlotLabel],
         ["Tranche d'âge LAMal", ageCatLabel],
         ["Genre", genderLabel],
         ["Nationalité / Permis", nationalityLabel],
         ["Taille du ménage", householdLabel],
-        ["Adresse / Localisation", fullAddress],
         ["Langue / Consentement nLPD", `${langLabel} — ${details?.consentAccepted === false ? "Non confirmé" : "Accepté (nLPD)"}`]
       ];
 
       const situationRows: Array<[string, string, boolean?]> = [
         ["Canton de résidence", filters?.canton || "Non renseigné", true],
         ["NPA / Commune / Région", npaDisplay],
-        ["Déjà assuré(e) en Suisse", hasCurrentLabel],
+        ["Déjà assuré(e) en Suisse", hasCurrentLabel, true],
         ["Caisse maladie actuelle", currentCaisseName],
-        ["Prime actuelle déclarée", currentPrem ? `CHF ${currentPrem.toFixed(2)} / mois` : "Non renseignée"],
-        ["Prime actuelle modifiée manuellement", formatBoolFr(details?.userHasEditedCurrentPremium, "Oui (saisie utilisateur)", "Non (estimation auto)")],
+        ["Prime actuelle déclarée", isNewArrival ? "Non applicable (nouvelle affiliation)" : (currentPrem ? `CHF ${currentPrem.toFixed(2)} / mois` : "Non renseignée")],
         ["Ancienneté caisse actuelle", yearsLabel],
         ["Échéance de résiliation", termLabel],
         ["Franchise annuelle LAMal", `CHF ${filters?.franchise ?? "300"}.- / an`, true],
-        ["Couverture Accident (SLA)", accidentLabel],
+        ["Couverture Accident (LAA)", accidentLabel],
         ["Modèle(s) souhaité(s)", modelLabel],
-        ["Critère de tri résultats", filters?.sortBy || "price"]
+        ["Critère de tri des résultats", sortByLabel]
       ];
 
       const lcaAndPrefsRows: Array<[string, string, boolean?]> = [
         ["Niveau LCA souhaité", suppLevelLabel],
         ["Division hospitalière", hospitalLabel],
         ["Options LCA cochées", suppNeedsDisplay],
-        ["Maladies chroniques", formatBoolFr(filters?.hasChronicConditions)],
-        ["Traitements médicaux en cours", formatBoolFr(filters?.hasActiveTreatments)],
-        ["Antécédents médicaux / hosp.", formatBoolFr(filters?.hasMedicalHistory)],
+        ["Maladies chroniques", noSuppRequested ? "Non applicable (LAMal de base uniquement)" : formatBoolFr(filters?.hasChronicConditions)],
+        ["Traitements médicaux en cours", noSuppRequested ? "Non applicable (LAMal de base uniquement)" : formatBoolFr(filters?.hasActiveTreatments)],
+        ["Antécédents médicaux / hosp.", noSuppRequested ? "Non applicable (LAMal de base uniquement)" : formatBoolFr(filters?.hasMedicalHistory)],
         ["Préférence de service", servicePrefMap[filters?.servicePreference] || "Non renseignée"],
-        ["Importance service client", serviceImpMap[filters?.clientServiceImportance] || "Non renseignée"],
-        ["Budget mensuel max.", filters?.maxMonthlyBudget ? `CHF ${Number(filters.maxMonthlyBudget)}.- / mois` : "Non spécifié"],
+        ["Importance du service client", serviceImpMap[filters?.clientServiceImportance] || "Non renseignée"],
+        ["Budget mensuel maximum", filters?.maxMonthlyBudget ? `CHF ${Number(filters.maxMonthlyBudget)}.- / mois` : "Non spécifié"],
         ["Priorité de comparaison", prioMap[filters?.comparisonPriority] || "Non renseignée"]
       ];
 
       const selectedOfferRows: Array<[string, string, boolean?]> = [
         [caisse ? "Caisse sélectionnée par le client" : "Meilleure offre calculée (#1)", effectiveCaisse?.name || "Simulation comparative générale", true],
-        ["Modèle de l'offre", effectiveCaisse?.realModelName || effectiveCaisse?.modelType || modelLabel],
-        ["Prime nette mensuelle (après -4.75 CHF)", computedPrem ? `CHF ${computedPrem.toFixed(2)} / mois` : "Non sélectionnée", true],
-        ["Prime brute OFSP", rawGrossPrem ? `CHF ${rawGrossPrem.toFixed(2)} / mois` : "N/A"],
-        ["Note satisfaction client", effectiveCaisse?.rating ? `${effectiveCaisse.rating} / 6` : "N/A"],
-        ["Économie mensuelle estimée", monthlySavingsStr],
-        ["Économie annuelle estimée", annualSavingsStr]
+        ["Modèle de l'offre", offerModelFr],
+        ["Prime nette mensuelle (après redistribution)", computedPrem ? `CHF ${computedPrem.toFixed(2)} / mois` : "Non sélectionnée", true],
+        ["Prime brute OFSP", rawGrossPrem ? `CHF ${rawGrossPrem.toFixed(2)} / mois` : "Non disponible"],
+        ["Note satisfaction client", effectiveCaisse?.rating ? `${effectiveCaisse.rating} / 6` : "Non disponible"],
+        ["Économie mensuelle estimée", monthlySavingsStr, savingsResult.status === "positive"],
+        ["Économie annuelle estimée", annualSavingsStr, savingsResult.status === "positive"]
       ];
 
       const topHealthOffersRows: Array<[string, string, boolean?]> = Array.isArray(details?.topOffers)
         ? details.topOffers.map((o: any, idx: number) => [
             `Offre #${idx + 1}`,
-            `${o.name} (${o.realModelName || o.modelType || "LAMal"}) — CHF ${Number(o.computedPremium || 0).toFixed(2)} / mois net (OFSP: CHF ${Number(o.rawPremium || 0).toFixed(2)})`,
+            `${o.name} (${o.realModelName || modelNamesMap[o.modelType] || "LAMal"}) — CHF ${Number(o.computedPremium || 0).toFixed(2)} / mois net (OFSP : CHF ${Number(o.rawPremium || 0).toFixed(2)})`,
             idx === 0
           ])
         : [];
 
-      subject = sanitizeHeader(`${isPreVerify ? "⏳ [PRÉ-VÉRIF]" : isPlanSelected ? "🎯 [PLAN CHOISI]" : isVerified ? "✅ [LEAD VÉRIFIÉ]" : "🔥 [NOUVEAU LEAD]"} Assurance Maladie (LAMal)${caisse?.name ? ` (${caisse.name})` : ""} - ${lead.firstName} ${lead.lastName} (${ageLabel} | ${lead.phone})`);
+      subject = sanitizeHeader(`${isPlanSelected ? "🎯 [OFFRE CHOISIE]" : "✅ [NOUVEAU LEAD]"} Assurance Maladie (LAMal)${caisse?.name ? ` (${caisse.name})` : ""} — ${lead.firstName} ${lead.lastName} (${ageLabel} | ${phoneCheck.international})`);
 
       textBody = `
 === RAPPORT COMPLET ASSURANCE MALADIE (LAMal & LCA) ===
 Statut : ${leadStatusLabel}
-Type d'événement : ${type || "health"}
 Horodatage : ${new Date().toISOString()}
 
---- 0. RÉSUMÉ PRIORITAIRE (OFFRE CHOISIE, TÉLÉPHONE & ÂGE) ---
+--- 0. RÉSUMÉ PRIORITAIRE (OFFRE CHOISIE, TÉLÉPHONE, ADRESSE & ÂGE) ---
 ${renderTextRows(healthPriorityRows.map(([k, v]) => [k, v]))}
 
 --- 1. COORDONNÉES & PROFIL PERSONNEL ---
@@ -868,8 +1341,7 @@ ${renderTextRows(lcaAndPrefsRows.map(([k, v]) => [k, v]))}
 ${renderTextRows(selectedOfferRows.map(([k, v]) => [k, v]))}
 ${topHealthOffersRows.length > 0 ? `\n--- 5. TOP OFFRES CALCULÉES ---\n${renderTextRows(topHealthOffersRows.map(([k, v]) => [k, v]))}` : ""}
 
---- 6. RÉCAPITULATIF EXHAUSTIF DE TOUS LES CHAMPS REÇUS ---
-${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
+Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
       `.trim();
 
       htmlBody = `
@@ -941,38 +1413,27 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
               </div>
             ` : ""}
 
-            <div style="margin-bottom: 20px; background-color: #2F2921; color: #FFFFFF; border-radius: 12px; padding: 20px; text-align: center;">
+            <div style="margin-bottom: 12px; background-color: #2F2921; color: #FFFFFF; border-radius: 12px; padding: 20px; text-align: center;">
               <span style="font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #ECE1D4; font-weight: bold;">${caisse ? "Offre / Caisse Sélectionnée" : "Meilleure Offre Calculée (#1)"}</span>
               <div style="font-size: 22px; font-weight: 900; color: #FFFFFF; margin: 6px 0;">${escapeHtml(effectiveCaisse?.name || "Simulation générale")}</div>
-              ${effectiveCaisse?.realModelName ? `<div style="font-size: 13px; color: #ECE1D4; margin-bottom: 6px;">Modèle : ${escapeHtml(effectiveCaisse.realModelName)}</div>` : ""}
+              ${offerModelFr ? `<div style="font-size: 13px; color: #ECE1D4; margin-bottom: 6px;">Modèle : ${escapeHtml(offerModelFr)}</div>` : ""}
               <div style="font-size: 30px; font-weight: 900; color: #D36D53; margin: 8px 0;">
-                ${computedPrem ? `CHF ${computedPrem.toFixed(2)}` : "À calculer"}<span style="font-size: 14px; font-weight: normal; color: #ECE1D4;"> / mois (net -4.75 CHF)</span>
+                ${computedPrem ? `CHF ${computedPrem.toFixed(2)}` : "À calculer"}<span style="font-size: 14px; font-weight: normal; color: #ECE1D4;"> / mois (net)</span>
               </div>
               ${rawGrossPrem ? `<div style="font-size: 12px; color: #ECE1D4;">Prime brute OFSP : CHF ${rawGrossPrem.toFixed(2)} / mois</div>` : ""}
-              ${(currentPrem && computedPrem && currentPrem > computedPrem) || details?.estimatedMonthlySavings ? `
-                <div style="background-color: rgba(211, 109, 83, 0.2); border: 1px solid #D36D53; border-radius: 8px; padding: 10px; margin-top: 12px; font-size: 13px; color: #FFF;">
-                  💰 <strong>Économie estimée :</strong> ${escapeHtml(monthlySavingsStr)} (${escapeHtml(annualSavingsStr)})
-                </div>
-              ` : ""}
-            </div>
-
-            <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
-              <h3 style="color: #7F7366; font-size: 12px; margin-top: 0; margin-bottom: 10px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase; letter-spacing: 0.5px;">
-                🧾 Annexe : Tous les champs bruts du formulaire (${allRawFieldRows.length} champs)
-              </h3>
-              <table style="width: 100%; border-collapse: collapse; font-size: 11px;">
-                ${renderHtmlRows(allRawFieldRows)}
-              </table>
+              <div style="background-color: rgba(255, 255, 255, 0.08); border: 1px solid ${savingsResult.status === "positive" ? "#D36D53" : "rgba(236,225,212,0.3)"}; border-radius: 8px; padding: 10px; margin-top: 12px; font-size: 13px; color: #FFF;">
+                💰 <strong>Économie :</strong> ${escapeHtml(monthlySavingsStr)} ${savingsResult.status === "positive" || savingsResult.status === "more_expensive" ? `(${escapeHtml(annualSavingsStr)})` : ""}
+              </div>
             </div>
           </div>
 
           <div style="background-color: #2F2921; color: #ECE1D4; font-size: 12px; text-align: center; padding: 14px; border-top: 1px solid rgba(255,255,255,0.1);">
-            © FENY SA — Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
+            Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
           </div>
         </div>
       `;
 
-      userConfirmationText = `Bonjour ${lead.firstName},\n\nNous avons bien reçu votre demande d'offre comparative d'Assurance Maladie (LAMal) auprès de ${caisse?.name || "nos caisses partenaires"}.\n\n=== RÉCAPITULATIF COMPLET DE VOTRE DEMANDE ===\n${renderTextRows(healthPriorityRows.map(([k, v]) => [k, v]))}\n\n--- Vos coordonnées & Profil ---\n${renderTextRows(personalRows.map(([k, v]) => [k, v]))}\n\n--- Localisation & Situation LAMal ---\n${renderTextRows(situationRows.map(([k, v]) => [k, v]))}\n\n--- Complémentaires (LCA) & Préférences ---\n${renderTextRows(lcaAndPrefsRows.map(([k, v]) => [k, v]))}\n\n--- Offre sélectionnée ---\n${renderTextRows(selectedOfferRows.map(([k, v]) => [k, v]))}\n\nUn conseiller Feny étudie votre dossier pour optimiser votre tarif.\n\nCordialement,\nL'équipe Le Fennec Malin`;
+      userConfirmationText = `Bonjour ${lead.firstName},\n\nNous avons bien reçu votre demande d'offre comparative d'Assurance Maladie (LAMal) auprès de ${caisse?.name || "nos caisses partenaires"}.\n\n=== RÉCAPITULATIF COMPLET DE VOTRE DEMANDE ===\n${renderTextRows(healthPriorityRows.map(([k, v]) => [k, v]))}\n\n--- Vos coordonnées & Profil ---\n${renderTextRows(personalRows.map(([k, v]) => [k, v]))}\n\n--- Localisation & Situation LAMal ---\n${renderTextRows(situationRows.map(([k, v]) => [k, v]))}\n\n--- Complémentaires (LCA) & Préférences ---\n${renderTextRows(lcaAndPrefsRows.map(([k, v]) => [k, v]))}\n\n--- Offre sélectionnée ---\n${renderTextRows(selectedOfferRows.map(([k, v]) => [k, v]))}\n\nUn conseiller Le Fennec Malin étudie votre dossier pour optimiser votre tarif.\n\nCordialement,\nL'équipe Le Fennec Malin`;
 
       userConfirmationHtml = `
         <div style="font-family: Arial, Helvetica, sans-serif; line-height: 1.6; color: #2F2921; max-width: 640px; border: 1px solid #ECE1D4; border-radius: 16px; overflow: hidden; margin: 0 auto; background-color: #FFFFFF; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
@@ -1050,21 +1511,22 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
               Des questions sur vos assurances ? Contactez-nous à <a href="mailto:contact@lefennecmalin.ch" style="color: #D36D53; font-weight: bold;">contact@lefennecmalin.ch</a>.
             </p>
             <p style="font-size: 14px; color: #2F2921; font-weight: bold; margin-top: 16px; margin-bottom: 0;">
-              L'équipe de Fenny, Le Fennec Malin 🇨🇭
+              L'équipe Le Fennec Malin 🇨🇭
             </p>
           </div>
 
           <div style="background-color: #2F2921; color: #ECE1D4; font-size: 11px; text-align: center; padding: 14px;">
-            © FENY SA — Comparateur neutre &amp; certifié en Suisse
+            Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
           </div>
         </div>
       `;
     } else {
-      // 3rd Pillar (Prévoyance)
+      // 3rd Pillar (Prévoyance) — 100% French & Conditionally Consistent
       const empStatus = filters?.employmentStatus || lead.profession || "salaried";
+      const isUnemployed = empStatus === "unemployed";
       const empStatusLabel =
         empStatus === "independent" ? "Indépendant(e)" :
-        empStatus === "unemployed" ? "Sans activité lucrative / En transition" : "Salarié(e)";
+        isUnemployed ? "Sans activité lucrative / En transition" : "Salarié(e)";
 
       const pillarTypeRaw = details?.pillarType || filters?.type || "3a";
       const pillarTypeMap: Record<string, string> = {
@@ -1095,7 +1557,11 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
         filters?.gender === "none" ? "Non précisé" : "Non renseigné";
 
       const incomeVal = filters?.annualIncome ?? filters?.grossIncome ?? filters?.income;
-      const incomeDisplay = incomeVal ? `CHF ${Number(incomeVal).toLocaleString("fr-CH")}.- / an` : "Non renseigné";
+      const incomeDisplay = isUnemployed
+        ? "CHF 0.- / an (sans activité lucrative)"
+        : incomeVal !== undefined && incomeVal !== null && Number(incomeVal) > 0
+          ? `CHF ${Number(incomeVal).toLocaleString("fr-CH")}.- / an`
+          : "Non renseigné";
 
       const savingFreq = filters?.savingFrequency === "yearly" ? "Annuelle" : "Mensuelle";
       const rawSavingAmt = details?.monthlyAmount ?? filters?.savingAmount;
@@ -1103,6 +1569,20 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
       const annualAmt = details?.annualAmount ? Number(details.annualAmount) : (monthlyAmt ? monthlyAmt * 12 : null);
       const dur = details?.duration ?? filters?.investmentHorizon ?? filters?.duration;
       const durNum = dur ? Number(dur) : null;
+
+      const userProfileMap: Record<string, string> = {
+        young: "Jeune actif / Début de carrière",
+        family: "Famille / Parent",
+        career: "Carrière / Cadre",
+        senior: "Pré-retraite (50 ans et +)"
+      };
+      const offersTabMap: Record<string, string> = {
+        all: "Toutes les offres",
+        insurance: "Assurances-vie",
+        bank: "Banques & Solutions numériques",
+        savings: "Épargne / Compte",
+        pension: "Prévoyance complète"
+      };
 
       const productTypeMap: Record<string, string> = {
         "pure-savings": "Épargne pure (Taux garanti / Compte)",
@@ -1112,7 +1592,7 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
       };
       const commitmentMap: Record<string, string> = {
         fixed: "Prime fixe (Assurance)",
-        flexible: "Versements flexibles (Banque / Fintech)",
+        flexible: "Versements flexibles (Banque / Solution numérique)",
         both: "Comparaison des deux (Fixe & Flexible)"
       };
       const riskMap: Record<string, string> = {
@@ -1143,7 +1623,7 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
         "5-10": "Dans 5 à 10 ans",
         long: "Dans plus de 10 ans",
         "over-10": "Dans plus de 10 ans",
-        none: "Aucun"
+        none: "Non applicable (aucun retrait anticipé)"
       };
       const priorityMap: Record<string, string> = {
         all: "Vue d'ensemble équilibrée",
@@ -1158,6 +1638,37 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
         coverage: "Couverture décès / invalidité"
       };
 
+      const isPureSavings = filters?.productType === "pure-savings";
+      const equityDisplay = isPureSavings
+        ? "0% (Épargne pure sans actions)"
+        : (filters?.equityPart || "Non spécifiée");
+
+      const earlyReason = filters?.earlyWithdrawalReason || "none";
+      const earlyHorizonDisplay = earlyReason === "none"
+        ? "Non applicable (conservation jusqu'à la retraite)"
+        : (withdrawalHorizonMap[filters?.earlyWithdrawalHorizon] || "Non précisé");
+
+      const hasExisting3P = filters?.hasExistingThirdPillar;
+      const existingInsurerDisplay = hasExisting3P === false
+        ? "Non applicable (aucun 3e pilier existant)"
+        : (filters?.existingInsurer || details?.currentPillar || filters?.currentPillar || "Non précisé");
+      const existingAmountDisplay = hasExisting3P === false
+        ? "Non applicable (aucun avoir existant)"
+        : (filters?.existingAmount ? `CHF ${Number(filters.existingAmount).toLocaleString("fr-CH")}.-` : "CHF 0.- / Non précisé");
+      const transferDisplay = hasExisting3P === false
+        ? "Ouverture d'un premier contrat"
+        : (filters?.transferType === "transfer" ? "Transfert / Rachat d'un contrat existant" : filters?.transferType === "new" ? "Nouveau contrat complémentaire" : "Non précisée");
+
+      const secondPillarDisplay = isUnemployed
+        ? "Non applicable (sans activité lucrative)"
+        : formatBoolFr(filters?.hasSecondPillar);
+
+      const maxDeductDisplay = isUnemployed
+        ? "Non applicable (Pilier 3a réservé aux revenus soumis à l'AVS)"
+        : (details?.maxAnnualDeduction && Number(details.maxAnnualDeduction) > 0
+            ? `CHF ${Number(details.maxAnnualDeduction).toLocaleString("fr-CH")}.- / an`
+            : "Selon statut professionnel");
+
       const effectiveAssureur = assureur || details?.bestAssureur || null;
       const taxSavingsYr = effectiveAssureur?.taxSavingsPerYear ? Number(effectiveAssureur.taxSavingsPerYear) : null;
       const totalTaxSavings = details?.totalTaxSavingsOverTerm
@@ -1166,95 +1677,99 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
 
       const lifePriorityRows: Array<[string, string, boolean?]> = [
         [assureur ? "🎯 Offre / Compagnie sélectionnée" : "Meilleure compagnie (#1)", `${effectiveAssureur?.name || "Solution 3e Pilier"} (${pillarLabel})`, true],
-        ["Capital projeté / Garanti", `${effectiveAssureur?.expectedSum ? `CHF ${Number(effectiveAssureur.expectedSum).toLocaleString("fr-CH")}.-` : "N/A"} / Garanti: ${effectiveAssureur?.guaranteedSum ? `CHF ${Number(effectiveAssureur.guaranteedSum).toLocaleString("fr-CH")}.-` : "N/A"}`, true],
+        ["Capital projeté / Garanti", `${effectiveAssureur?.expectedSum ? `CHF ${Number(effectiveAssureur.expectedSum).toLocaleString("fr-CH")}.-` : "Non disponible"} / Garanti : ${effectiveAssureur?.guaranteedSum ? `CHF ${Number(effectiveAssureur.guaranteedSum).toLocaleString("fr-CH")}.-` : "Non disponible"}`, true],
         ["Nom & Prénom", `${lead.firstName} ${lead.lastName}`, true],
-        ["Numéro de téléphone", lead.phone, true],
-        ["Âge du client", `${lifeAgeLabel}${birthDateRaw ? ` (né(e) le ${formatDateCH(birthDateRaw)})` : ""}`, true],
-        ["Adresse E-mail", lead.email, true],
-        ["Canton / Épargne / Durée", `${filters?.canton || "N/A"} — ${monthlyAmt ? `CHF ${monthlyAmt}.-/mois` : "N/A"} sur ${durNum || "?"} ans`]
+        ["Téléphone (E.164)", phoneDisplayFull, true],
+        ["Âge du prospect", `${lifeAgeLabel}${birthDateRaw ? ` (né(e) le ${formatDateCH(birthDateRaw)})` : ""}`, true],
+        ["Adresse e-mail", cleanEmail, true],
+        ["Adresse de domicile", addressDisplayFull, true],
+        ["Canton / Épargne / Durée", `${filters?.canton || "Non renseigné"} — ${monthlyAmt ? `CHF ${monthlyAmt}.-/mois` : "Non précisée"} sur ${durNum || "?"} ans`]
       ];
 
       const lifePersonalRows: Array<[string, string, boolean?]> = [
         ["Prénom & Nom", `${lead.firstName} ${lead.lastName}`, true],
-        ["Téléphone Mobile", lead.phone, true],
-        ["Adresse E-mail", lead.email, true],
+        ["Téléphone (format international)", phoneDisplayFull, true],
+        ["Vérification du format téléphone", PHONE_VALIDATION_DISCLAIMER_FR],
+        ["Adresse e-mail", cleanEmail, true],
+        ["Adresse complète", addressDisplayFull, true],
+        ["Détail de l'adresse", `N° ${addrCheck.normalized.houseNumber}, ${addrCheck.normalized.street}, ${addrCheck.normalized.postalCode} ${addrCheck.normalized.city}, ${addressCountryFr}`],
+        ["Statut vérification adresse", `${addressVerificationNote}. ${ADDRESS_DISCLAIMER_FR}`],
         ["Âge", lifeAgeLabel, true],
         ["Date de naissance", birthDisplay],
-        ["Date saisie (JJ.MM.AAAA)", details?.typedBirthDate || formatDateCH(birthDateRaw)],
         ["Créneau de rappel", timeSlotLabel],
         ["Genre", genderLabel],
         ["Canton de résidence", filters?.canton || "Non renseigné", true],
         ["Statut professionnel", empStatusLabel, true],
-        ["Affilié(e) 2ème pilier (LPP)", formatBoolFr(filters?.hasSecondPillar)],
+        ["Affilié(e) 2ème pilier (LPP)", secondPillarDisplay],
         ["Revenu annuel brut", incomeDisplay],
-        ["Plafond légal 3a applicable", details?.maxAnnualDeduction ? `CHF ${Number(details.maxAnnualDeduction).toLocaleString("fr-CH")}.- / an` : "Selon statut"],
+        ["Plafond légal 3a applicable", maxDeductDisplay],
         ["Langue / Consentement nLPD", `${langLabel} — ${details?.consentAccepted === false ? "Non confirmé" : "Accepté (nLPD)"}`]
       ];
 
+      const disabilityNeeded = filters?.disabilityCoverageNeeded || "none";
       const lifeProductRows: Array<[string, string, boolean?]> = [
         ["Type de prévoyance", pillarLabel, true],
-        ["Profil utilisateur", filters?.profile || "Non spécifié"],
+        ["Profil utilisateur", userProfileMap[filters?.profile] || "Non spécifié"],
         ["Type de produit souhaité", productTypeMap[filters?.productType] || "Non spécifié"],
-        ["Part en actions souhaitée", filters?.equityPart || "Non spécifiée"],
+        ["Part en actions souhaitée", equityDisplay],
         ["Couverture décès souhaitée", formatBoolFr(filters?.deathCoverageNeeded)],
-        ["Capital décès souhaité", filters?.deathCoverageNeeded && filters?.deathCoverageAmount ? `CHF ${Number(filters.deathCoverageAmount).toLocaleString("fr-CH")}.-` : "Non applicable / Non précisé"],
-        ["Couverture incapacité / invalidité", filters?.disabilityCoverageNeeded === "rente" || filters?.disabilityCoverageNeeded === "monthly-pension" ? "Rente mensuelle" : filters?.disabilityCoverageNeeded === "capital" ? "Capital" : "Aucune"],
-        ["Rente invalidité souhaitée", filters?.disabilityPensionAmount ? `CHF ${Number(filters.disabilityPensionAmount).toLocaleString("fr-CH")}.- / mois` : "Non spécifiée"],
+        ["Capital décès souhaité", filters?.deathCoverageNeeded && filters?.deathCoverageAmount ? `CHF ${Number(filters.deathCoverageAmount).toLocaleString("fr-CH")}.-` : "Non applicable"],
+        ["Couverture incapacité / invalidité", disabilityNeeded === "rente" || disabilityNeeded === "monthly-pension" ? "Rente mensuelle" : disabilityNeeded === "capital" ? "Capital" : "Aucune"],
+        ["Rente invalidité souhaitée", disabilityNeeded !== "none" && filters?.disabilityPensionAmount ? `CHF ${Number(filters.disabilityPensionAmount).toLocaleString("fr-CH")}.- / mois` : "Non applicable"],
         ["Libération du paiement des primes", formatBoolFr(filters?.premiumExemptionNeeded)],
         ["Personnes à charge / Famille", formatBoolFr(filters?.hasDependents)]
       ];
 
       const lifeSavingsRows: Array<[string, string, boolean?]> = [
-        ["Épargne mensuelle", monthlyAmt ? `CHF ${monthlyAmt}.- / mois` : "N/A", true],
-        ["Épargne annuelle estimée", annualAmt ? `CHF ${annualAmt}.- / an` : "N/A"],
+        ["Épargne mensuelle", monthlyAmt ? `CHF ${monthlyAmt}.- / mois` : "Non renseignée", true],
+        ["Épargne annuelle estimée", annualAmt ? `CHF ${annualAmt}.- / an` : "Non renseignée"],
         ["Fréquence de versement", savingFreq],
         ["Type d'engagement", commitmentMap[filters?.commitmentPreference] || "Non spécifié"],
-        ["Horizon / Durée du contrat", durNum ? `${durNum} ans` : "N/A", true],
+        ["Horizon / Durée du contrat", durNum ? `${durNum} ans` : "Non renseignée", true],
         ["Profil de risque", riskMap[filters?.riskTolerance || filters?.riskProfile] || "Non spécifié"],
-        ["Réaction en cas de baisse boursière", reactionMap[filters?.reactionToDrop] || "Non spécifiée"],
-        ["Préférence investissements ESG", formatBoolFr(filters?.prefersEsg, "Oui (Durable / ESG)", "Non / Indifférent")],
-        ["Projet de retrait anticipé", withdrawalReasonMap[filters?.earlyWithdrawalReason] || "Aucun"],
-        ["Horizon de retrait anticipé", withdrawalHorizonMap[filters?.earlyWithdrawalHorizon] || "Non applicable"]
+        ["Réaction en cas de baisse boursière", isPureSavings ? "Non applicable (épargne pure sans actions)" : (reactionMap[filters?.reactionToDrop] || "Non spécifiée")],
+        ["Préférence investissements durables (ESG)", formatBoolFr(filters?.prefersEsg, "Oui (Durable / ESG)", "Non / Indifférent")],
+        ["Projet de retrait anticipé", withdrawalReasonMap[earlyReason] || "Aucun"],
+        ["Horizon de retrait anticipé", earlyHorizonDisplay]
       ];
 
       const lifeExistingRows: Array<[string, string, boolean?]> = [
-        ["3ème pilier déjà existant", formatBoolFr(filters?.hasExistingThirdPillar)],
-        ["Prestataire actuel", filters?.existingInsurer || details?.currentPillar || filters?.currentPillar || "Aucun"],
-        ["Avoir déjà accumulé", filters?.existingAmount ? `CHF ${Number(filters.existingAmount).toLocaleString("fr-CH")}.-` : "CHF 0.- / Non précisé"],
-        ["Démarche souhaitée", filters?.transferType === "transfer" ? "Transfert / Rachat d'un contrat existant" : filters?.transferType === "new" ? "Nouveau contrat complémentaire" : "Non précisée"],
+        ["3ème pilier déjà existant", formatBoolFr(hasExisting3P)],
+        ["Prestataire actuel", existingInsurerDisplay],
+        ["Avoir déjà accumulé", existingAmountDisplay],
+        ["Démarche souhaitée", transferDisplay],
         ["Objectif principal", priorityMap[filters?.priority || filters?.objective] || "Non précisé"],
-        ["Priorité #1", priorityMap[filters?.priorityRank1] || "Non précisée"],
-        ["Priorité #2", priorityMap[filters?.priorityRank2] || "Non précisée"],
-        ["Onglet tri résultats", details?.offersTab || "all"]
+        ["Priorité n° 1", priorityMap[filters?.priorityRank1] || "Non précisée"],
+        ["Priorité n° 2", priorityMap[filters?.priorityRank2] || "Non précisée"],
+        ["Filtre d'affichage des résultats", offersTabMap[details?.offersTab] || "Toutes les offres"]
       ];
 
       const lifeOfferRows: Array<[string, string, boolean?]> = [
         [assureur ? "Compagnie sélectionnée par le client" : "Meilleure offre calculée (#1)", effectiveAssureur?.name || "Simulation générale", true],
-        ["Score comparateur", effectiveAssureur?.score ? `${effectiveAssureur.score} / 100` : "N/A"],
-        ["Capital projeté à terme", effectiveAssureur?.expectedSum ? `CHF ${Number(effectiveAssureur.expectedSum).toLocaleString("fr-CH")}.-` : "N/A", true],
-        ["Capital garanti", effectiveAssureur?.guaranteedSum ? `CHF ${Number(effectiveAssureur.guaranteedSum).toLocaleString("fr-CH")}.-` : "N/A"],
-        ["Total capital investi", effectiveAssureur?.totalInvested ? `CHF ${Number(effectiveAssureur.totalInvested).toLocaleString("fr-CH")}.-` : "N/A"],
-        ["Gain fiscal annuel estimé", taxSavingsYr ? `CHF ${taxSavingsYr.toLocaleString("fr-CH")}.- / an` : "N/A"],
-        ["Gain fiscal total estimé", totalTaxSavings ? `CHF ${totalTaxSavings.toLocaleString("fr-CH")}.- sur ${durNum || "?"} ans` : "N/A"]
+        ["Score comparateur", effectiveAssureur?.score ? `${effectiveAssureur.score} / 100` : "Non disponible"],
+        ["Capital projeté à terme", effectiveAssureur?.expectedSum ? `CHF ${Number(effectiveAssureur.expectedSum).toLocaleString("fr-CH")}.-` : "Non disponible", true],
+        ["Capital garanti", effectiveAssureur?.guaranteedSum ? `CHF ${Number(effectiveAssureur.guaranteedSum).toLocaleString("fr-CH")}.-` : "Non disponible"],
+        ["Total capital investi", effectiveAssureur?.totalInvested ? `CHF ${Number(effectiveAssureur.totalInvested).toLocaleString("fr-CH")}.-` : "Non disponible"],
+        ["Économie fiscale annuelle estimée", taxSavingsYr && !isUnemployed ? `CHF ${taxSavingsYr.toLocaleString("fr-CH")}.- / an` : (isUnemployed ? "Non applicable (sans revenu AVS)" : "Non disponible")],
+        ["Économie fiscale totale estimée", totalTaxSavings && !isUnemployed ? `CHF ${totalTaxSavings.toLocaleString("fr-CH")}.- sur ${durNum || "?"} ans` : (isUnemployed ? "Non applicable" : "Non disponible")]
       ];
 
       const topLifeOffersRows: Array<[string, string, boolean?]> = Array.isArray(details?.topOffers)
         ? details.topOffers.map((o: any, idx: number) => [
             `Offre #${idx + 1}`,
-            `${o.name} — Capital projeté: CHF ${Number(o.expectedSum || 0).toLocaleString("fr-CH")}.- | Garanti: CHF ${Number(o.guaranteedSum || 0).toLocaleString("fr-CH")}.- | Gain fiscal/an: CHF ${Number(o.taxSavingsPerYear || 0).toLocaleString("fr-CH")}.-`,
+            `${o.name} — Capital projeté : CHF ${Number(o.expectedSum || 0).toLocaleString("fr-CH")}.- | Garanti : CHF ${Number(o.guaranteedSum || 0).toLocaleString("fr-CH")}.- | Gain fiscal/an : CHF ${Number(o.taxSavingsPerYear || 0).toLocaleString("fr-CH")}.-`,
             idx === 0
           ])
         : [];
 
-      subject = sanitizeHeader(`${isPreVerify ? "⏳ [PRÉ-VÉRIF]" : isPlanSelected ? "🎯 [PLAN CHOISI]" : isVerified ? "✅ [LEAD VÉRIFIÉ]" : "💎 [NOUVEAU LEAD]"} Prévoyance (3ème Pilier)${assureur?.name ? ` (${assureur.name})` : ""} - ${lead.firstName} ${lead.lastName} (${lifeAgeLabel} | ${lead.phone})`);
+      subject = sanitizeHeader(`${isPlanSelected ? "🎯 [OFFRE CHOISIE]" : "✅ [NOUVEAU LEAD]"} Prévoyance (3ème Pilier)${assureur?.name ? ` (${assureur.name})` : ""} — ${lead.firstName} ${lead.lastName} (${lifeAgeLabel} | ${phoneCheck.international})`);
 
       textBody = `
 === RAPPORT COMPLET PRÉVOYANCE (3e PILIER) ===
 Statut : ${leadStatusLabel}
-Type d'événement : ${type || "life_pension"}
 Horodatage : ${new Date().toISOString()}
 
---- 0. RÉSUMÉ PRIORITAIRE (OFFRE CHOISIE, TÉLÉPHONE & ÂGE) ---
+--- 0. RÉSUMÉ PRIORITAIRE (OFFRE CHOISIE, TÉLÉPHONE, ADRESSE & ÂGE) ---
 ${renderTextRows(lifePriorityRows.map(([k, v]) => [k, v]))}
 
 --- 1. COORDONNÉES & PROFIL PERSONNEL ---
@@ -1273,8 +1788,7 @@ ${renderTextRows(lifeExistingRows.map(([k, v]) => [k, v]))}
 ${renderTextRows(lifeOfferRows.map(([k, v]) => [k, v]))}
 ${topLifeOffersRows.length > 0 ? `\n--- 6. TOP COMPAGNIES SIMULÉES ---\n${renderTextRows(topLifeOffersRows.map(([k, v]) => [k, v]))}` : ""}
 
---- 7. RÉCAPITULATIF EXHAUSTIF DE TOUS LES CHAMPS REÇUS ---
-${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
+Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
       `.trim();
 
       htmlBody = `
@@ -1355,38 +1869,29 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
               </div>
             ` : ""}
 
-            <div style="margin-bottom: 20px; background-color: #2F2921; color: #FFFFFF; border-radius: 12px; padding: 20px; text-align: center;">
+            <div style="margin-bottom: 12px; background-color: #2F2921; color: #FFFFFF; border-radius: 12px; padding: 20px; text-align: center;">
               <span style="font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #ECE1D4; font-weight: bold;">${assureur ? "Compagnie Sélectionnée" : "Meilleure Compagnie Calculée (#1)"}</span>
               <div style="font-size: 22px; font-weight: 900; color: #FFFFFF; margin: 6px 0;">${escapeHtml(effectiveAssureur?.name || "Solution Optimisée 3e Pilier")}</div>
               <div style="font-size: 28px; font-weight: 900; color: #D36D53; margin: 8px 0;">
                 ${effectiveAssureur?.expectedSum ? `CHF ${Number(effectiveAssureur.expectedSum).toLocaleString("fr-CH")}.-` : "À calculer"}<span style="font-size: 14px; font-weight: normal; color: #ECE1D4;"> de capital projeté</span>
               </div>
               ${effectiveAssureur?.guaranteedSum ? `<div style="font-size: 12px; color: #ECE1D4;">Capital garanti : CHF ${Number(effectiveAssureur.guaranteedSum).toLocaleString("fr-CH")}.-</div>` : ""}
-              ${taxSavingsYr ? `
+              ${taxSavingsYr && !isUnemployed ? `
                 <div style="background-color: rgba(19, 115, 51, 0.3); border: 1px solid #137333; border-radius: 8px; padding: 12px; margin-top: 12px; font-size: 13px; color: #E6F4EA;">
-                  🍃 <strong>Économie d'impôts :</strong> CHF ${taxSavingsYr.toLocaleString("fr-CH")}.- / an
+                  🍃 <strong>Économie d'impôts estimée :</strong> CHF ${taxSavingsYr.toLocaleString("fr-CH")}.- / an
                   ${totalTaxSavings ? `(soit <strong>CHF ${totalTaxSavings.toLocaleString("fr-CH")}.-</strong> sur ${durNum} ans)` : ""}
                 </div>
               ` : ""}
             </div>
-
-            <div style="background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
-              <h3 style="color: #7F7366; font-size: 12px; margin-top: 0; margin-bottom: 10px; border-bottom: 1px solid #F7F1EB; padding-bottom: 6px; text-transform: uppercase; letter-spacing: 0.5px;">
-                🧾 Annexe : Tous les champs bruts du formulaire (${allRawFieldRows.length} champs)
-              </h3>
-              <table style="width: 100%; border-collapse: collapse; font-size: 11px;">
-                ${renderHtmlRows(allRawFieldRows)}
-              </table>
-            </div>
           </div>
 
           <div style="background-color: #2F2921; color: #ECE1D4; font-size: 12px; text-align: center; padding: 14px; border-top: 1px solid rgba(255,255,255,0.1);">
-            © FENY SA — Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
+            Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
           </div>
         </div>
       `;
 
-      userConfirmationText = `Bonjour ${lead.firstName},\n\nNous avons bien reçu votre demande d'étude de Prévoyance (3ème Pilier) pour ${assureur?.name || "votre 3e pilier"}.\n\n=== RÉCAPITULATIF COMPLET DE VOTRE DEMANDE ===\n${renderTextRows(lifePriorityRows.map(([k, v]) => [k, v]))}\n\n--- Vos coordonnées & Profil ---\n${renderTextRows(lifePersonalRows.map(([k, v]) => [k, v]))}\n\n--- Produit & Couvertures Risques ---\n${renderTextRows(lifeProductRows.map(([k, v]) => [k, v]))}\n\n--- Épargne, Risque & Retrait ---\n${renderTextRows(lifeSavingsRows.map(([k, v]) => [k, v]))}\n\n--- Situation Existante & Priorités ---\n${renderTextRows(lifeExistingRows.map(([k, v]) => [k, v]))}\n\n--- Offre sélectionnée ---\n${renderTextRows(lifeOfferRows.map(([k, v]) => [k, v]))}\n\nUn conseiller spécialisé étudie vos données afin d'optimiser vos déductions fiscales.\n\nCordialement,\nL'équipe Le Fennec Malin`;
+      userConfirmationText = `Bonjour ${lead.firstName},\n\nNous avons bien reçu votre demande d'étude de Prévoyance (3ème Pilier) pour ${assureur?.name || "votre 3e pilier"}.\n\n=== RÉCAPITULATIF COMPLET DE VOTRE DEMANDE ===\n${renderTextRows(lifePriorityRows.map(([k, v]) => [k, v]))}\n\n--- Vos coordonnées & Profil ---\n${renderTextRows(lifePersonalRows.map(([k, v]) => [k, v]))}\n\n--- Produit & Couvertures Risques ---\n${renderTextRows(lifeProductRows.map(([k, v]) => [k, v]))}\n\n--- Épargne, Risque & Retrait ---\n${renderTextRows(lifeSavingsRows.map(([k, v]) => [k, v]))}\n\n--- Situation Existante & Priorités ---\n${renderTextRows(lifeExistingRows.map(([k, v]) => [k, v]))}\n\n--- Offre sélectionnée ---\n${renderTextRows(lifeOfferRows.map(([k, v]) => [k, v]))}\n\nUn conseiller Le Fennec Malin étudie vos données afin d'optimiser vos déductions fiscales.\n\nCordialement,\nL'équipe Le Fennec Malin`;
 
       userConfirmationHtml = `
         <div style="font-family: Arial, Helvetica, sans-serif; line-height: 1.6; color: #2F2921; max-width: 640px; border: 1px solid #ECE1D4; border-radius: 16px; overflow: hidden; margin: 0 auto; background-color: #FFFFFF; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
@@ -1464,7 +1969,7 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
               </h4>
               <ul style="margin: 0; padding-left: 20px; font-size: 13px; color: #4A4036; line-height: 1.7;">
                 <li>Un expert certifié en prévoyance suisse calcule votre déduction fiscale maximale selon votre canton (${escapeHtml(filters?.canton || "Suisse")}).</li>
-                <li>Votre projet d'épargne complet avec tableaux d'amortissement vous sera envoyé par e-mail au format PDF.</li>
+                <li>Votre projet d'épargne complet vous sera envoyé par e-mail au format PDF.</li>
                 <li>Votre conseiller est disponible au <strong>${safePhone}</strong> (${safeTimeSlot}) pour ajuster votre plan sans engagement.</li>
               </ul>
             </div>
@@ -1473,12 +1978,12 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
               Une question sur la fiscalité ou vos contrats ? Écrivez-nous à <a href="mailto:contact@lefennecmalin.ch" style="color: #D36D53; font-weight: bold;">contact@lefennecmalin.ch</a>.
             </p>
             <p style="font-size: 14px; color: #2F2921; font-weight: bold; margin-top: 16px; margin-bottom: 0;">
-              L'équipe de Fenny, Le Fennec Malin 🇨🇭
+              L'équipe Le Fennec Malin 🇨🇭
             </p>
           </div>
 
           <div style="background-color: #2F2921; color: #ECE1D4; font-size: 11px; text-align: center; padding: 14px;">
-            © FENY SA — Comparateur neutre de prévoyance &amp; assurances
+            Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
           </div>
         </div>
       `;
@@ -1493,61 +1998,38 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
       }
     ] : [];
 
-    // Reuse a single SMTP transporter for all emails in this request to prevent concurrent Gmail login throttling
     const sharedSmtp = createSmtpTransporter();
-    const adminResults: SendEmailResult[] = [];
-    const replyToClient = lead.email && typeof lead.email === "string" && lead.email.includes("@") ? lead.email.trim() : undefined;
+    let adminEmailResult: SendEmailResult = { sent: false, provider: "none", reason: "NOT_SENT" };
+    let adminEmailsDispatched = 0;
+    let clientEmailsDispatched = 0;
 
     try {
-      // 1. Send Admin Lead Email to lefennecmalin@gmail.com (and optional LEAD_RECIPIENT_EMAIL)
-      for (const addr of adminRecipients) {
-        const resItem = await sendEmail({
-          to: addr,
-          subject,
-          text: textBody,
-          html: htmlBody,
-          replyTo: replyToClient,
-          transporter: sharedSmtp?.transporter || null,
-          attachments
-        });
-        adminResults.push(resItem);
+      // STRICTLY ONE admin email per lead to primaryAdminEmail (no BCC, no duplicate client copy)
+      adminEmailResult = await sendEmail({
+        to: primaryAdminEmail,
+        subject,
+        text: textBody,
+        html: htmlBody,
+        replyTo: cleanEmail,
+        transporter: sharedSmtp?.transporter || null,
+        attachments
+      });
+      if (adminEmailResult.sent) {
+        adminEmailsDispatched = 1;
       }
 
-      // 2. Send User Confirmation Email to the user AND also a copy to lefennecmalin@gmail.com (if not pre-verify step)
-      if (!isPreVerify) {
-        const confirmationTargets: Array<{ to: string; subject: string; bcc?: string[]; replyTo?: string }> = [];
-        if (lead.email) {
-          const isLeadAdmin = adminRecipients.some((addr) => addr.toLowerCase() === lead.email.toLowerCase());
-          const bccAdmins = !isLeadAdmin
-            ? adminRecipients.map((a) => (normalizeGmailBase(a) ? buildGmailPlusAlias(a, "copie") : a))
-            : undefined;
-          confirmationTargets.push({
-            to: lead.email,
-            subject: sanitizeHeader(`✅ Confirmation de votre demande — Le Fennec Malin`),
-            bcc: bccAdmins
-          });
-        }
-        for (const adminAddr of adminRecipients) {
-          if (!lead.email || adminAddr.toLowerCase() !== lead.email.toLowerCase()) {
-            confirmationTargets.push({
-              to: adminAddr,
-              subject: sanitizeHeader(`✅ [COPIE CONFIRMATION CLIENT] ${lead.firstName} ${lead.lastName} — Le Fennec Malin`),
-              replyTo: replyToClient
-            });
-          }
-        }
-
-        for (const target of confirmationTargets) {
-          await sendEmail({
-            to: target.to,
-            subject: target.subject,
-            text: userConfirmationText,
-            html: userConfirmationHtml,
-            bcc: target.bcc,
-            replyTo: target.replyTo,
-            transporter: sharedSmtp?.transporter || null,
-            attachments
-          }).catch(err => console.error("[LeadUserConfirmation] Error:", err));
+      // Client confirmation ONLY to prospect when their email differs from primaryAdminEmail (no BCC)
+      if (cleanEmail !== primaryAdminEmail.toLowerCase()) {
+        const clientResult = await sendEmail({
+          to: cleanEmail,
+          subject: sanitizeHeader(`✅ Confirmation de votre demande — Le Fennec Malin`),
+          text: userConfirmationText,
+          html: userConfirmationHtml,
+          transporter: sharedSmtp?.transporter || null,
+          attachments
+        }).catch(err => ({ sent: false, provider: "none" as const, error: err?.message }));
+        if (clientResult?.sent) {
+          clientEmailsDispatched = 1;
         }
       }
     } finally {
@@ -1556,35 +2038,49 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
       }
     }
 
-    const adminEmailResult = adminResults.find((r) => r.sent) || adminResults[0] || { sent: false, provider: "none", reason: "NO_RECIPIENT" };
+    // Record successful deduplication keys ONLY after processing finishes
+    if (explicitSubKey) {
+      processedSubmissions.set(explicitSubKey, { timestamp: now, ttlMs: SUBMISSION_TTL_MS, offerKey: selectedOfferKey });
+    }
+    processedSubmissions.set(prospectDedupKey, { timestamp: now, ttlMs: PROSPECT_DEDUP_TTL_MS, offerKey: selectedOfferKey });
 
     if (adminEmailResult.sent) {
       return res.json({
         success: true,
         emailSent: true,
         method: adminEmailResult.provider,
-        recipients: adminRecipients
+        recipients: [primaryAdminEmail],
+        adminEmailsDispatched,
+        clientEmailsDispatched,
+        normalizedPhone: phoneCheck.e164,
+        normalizedAddress: addrCheck.normalized
       });
     } else {
       console.log("\n=======================================================");
       console.log("⚠️ EMAIL NOT SENT (" + adminEmailResult.reason + "): " + (adminEmailResult.error || "No SMTP / Resend credentials"));
-      console.log(`Recipients: ${adminRecipients.join(", ")}`);
+      console.log(`Recipient: ${primaryAdminEmail}`);
       console.log(`Subject: ${subject}`);
       console.log(textBody);
       console.log("=======================================================\n");
 
-      return res.json({ 
-        success: true, 
+      return res.json({
+        success: true,
         emailSent: false,
         method: "console_log",
         emailError: adminEmailResult.error || adminEmailResult.reason,
-        recipients: adminRecipients,
-        info: "Lead logged to server console. To receive actual emails at lefennecmalin@gmail.com, configure RESEND_API_KEY or SMTP_HOST / SMTP_USER / SMTP_PASS."
+        recipients: [primaryAdminEmail],
+        adminEmailsDispatched: 0,
+        clientEmailsDispatched,
+        normalizedPhone: phoneCheck.e164,
+        normalizedAddress: addrCheck.normalized,
+        info: "Lead traité (1 notification prévue pour lefennecmalin@gmail.com). Configurez RESEND_API_KEY ou SMTP_* pour l'envoi réel."
       });
     }
   } catch (error: any) {
     console.error("[SubmitLeadError]", error);
-    res.status(500).json({ error: error.message || "An error occurred while saving the lead." });
+    res.status(500).json({ error: error.message || "Une erreur est survenue lors de l'enregistrement de la demande." });
+  } finally {
+    for (const k of trackedKeys) inFlightSubmissions.delete(k);
   }
 });
 
