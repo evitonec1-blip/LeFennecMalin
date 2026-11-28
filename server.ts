@@ -609,9 +609,17 @@ app.post("/api/submit-lead", async (req, res) => {
 
       const birthDateRaw = filters?.birthDate || lead.birthDate;
       const computedAge = computeAgeFromBirthDate(birthDateRaw);
+      const finalAge = computedAge ?? (
+        details?.calculatedAge !== undefined && details?.calculatedAge !== null && !Number.isNaN(Number(details.calculatedAge))
+          ? Number(details.calculatedAge)
+          : (filters?.age ?? lead.age ?? null)
+      );
+      const ageLabel = finalAge !== null ? `${finalAge} ans` : "Non renseigné";
       const birthDateDisplay = birthDateRaw
-        ? `${formatDateCH(birthDateRaw)}${computedAge !== null ? ` (${computedAge} ans)` : ""}`
-        : (filters?.yearOfBirth || lead.birthYear ? `Année ${filters?.yearOfBirth || lead.birthYear}` : "Non spécifiée");
+        ? `${formatDateCH(birthDateRaw)}${finalAge !== null ? ` (${finalAge} ans)` : ""}`
+        : (filters?.yearOfBirth || lead.birthYear
+            ? `Année ${filters?.yearOfBirth || lead.birthYear}${finalAge !== null ? ` (${finalAge} ans)` : ""}`
+            : (finalAge !== null ? `${finalAge} ans` : "Non spécifiée"));
 
       // Current insurance
       const hasCurrentLabel = formatBoolFr(filters?.hasCurrentInsurer, "Oui, déjà assuré(e)", "Non (nouvelle affiliation / arrivée en Suisse)");
@@ -685,13 +693,24 @@ app.post("/api/submit-lead", async (req, res) => {
         annualSavingsStr = `CHF ${((currentPrem - computedPrem) * 12).toFixed(2)} / an`;
       }
 
+      const healthPriorityRows: Array<[string, string, boolean?]> = [
+        [caisse ? "🎯 Offre sélectionnée" : "Meilleure offre (#1)", `${effectiveCaisse?.name || "Simulation générale"}${effectiveCaisse?.realModelName ? ` — ${effectiveCaisse.realModelName}` : ""}`, true],
+        ["Prime nette mensuelle", computedPrem ? `CHF ${computedPrem.toFixed(2)} / mois` : "À calculer", true],
+        ["Nom & Prénom", `${lead.firstName} ${lead.lastName}`, true],
+        ["Numéro de téléphone", lead.phone, true],
+        ["Âge du client", `${ageLabel}${birthDateRaw ? ` (né(e) le ${formatDateCH(birthDateRaw)})` : ""}`, true],
+        ["Adresse E-mail", lead.email, true],
+        ["Canton / NPA / Franchise", `${filters?.canton || "N/A"} — ${npaDisplay} — Franchise CHF ${filters?.franchise ?? "300"}.-`]
+      ];
+
       const personalRows: Array<[string, string, boolean?]> = [
         ["Prénom & Nom", `${lead.firstName} ${lead.lastName}`, true],
-        ["Adresse E-mail", lead.email, true],
         ["Téléphone Mobile", lead.phone, true],
-        ["Créneau de rappel", timeSlotLabel],
+        ["Adresse E-mail", lead.email, true],
+        ["Âge", ageLabel, true],
         ["Date de naissance", birthDateDisplay],
         ["Date saisie (JJ.MM.AAAA)", details?.typedBirthDate || formatDateCH(birthDateRaw)],
+        ["Créneau de rappel", timeSlotLabel],
         ["Tranche d'âge LAMal", ageCatLabel],
         ["Genre", genderLabel],
         ["Nationalité / Permis", nationalityLabel],
@@ -728,10 +747,10 @@ app.post("/api/submit-lead", async (req, res) => {
         ["Priorité de comparaison", prioMap[filters?.comparisonPriority] || "Non renseignée"]
       ];
 
-      const selectedOfferRows: Array<[string, string]> = [
-        [caisse ? "Caisse sélectionnée par le client" : "Meilleure offre calculée (#1)", effectiveCaisse?.name || "Simulation comparative générale"],
+      const selectedOfferRows: Array<[string, string, boolean?]> = [
+        [caisse ? "Caisse sélectionnée par le client" : "Meilleure offre calculée (#1)", effectiveCaisse?.name || "Simulation comparative générale", true],
         ["Modèle de l'offre", effectiveCaisse?.realModelName || effectiveCaisse?.modelType || modelLabel],
-        ["Prime nette mensuelle (après -4.75 CHF)", computedPrem ? `CHF ${computedPrem.toFixed(2)} / mois` : "Non sélectionnée"],
+        ["Prime nette mensuelle (après -4.75 CHF)", computedPrem ? `CHF ${computedPrem.toFixed(2)} / mois` : "Non sélectionnée", true],
         ["Prime brute OFSP", rawGrossPrem ? `CHF ${rawGrossPrem.toFixed(2)} / mois` : "N/A"],
         ["Note satisfaction client", effectiveCaisse?.rating ? `${effectiveCaisse.rating} / 6` : "N/A"],
         ["Économie mensuelle estimée", monthlySavingsStr],
@@ -746,13 +765,16 @@ app.post("/api/submit-lead", async (req, res) => {
           ])
         : [];
 
-      subject = sanitizeHeader(`${isPreVerify ? "⏳ [PRÉ-VÉRIF]" : isPlanSelected ? "🎯 [PLAN CHOISI]" : isVerified ? "✅ [LEAD VÉRIFIÉ]" : "🔥 [NOUVEAU LEAD]"} Assurance Maladie (LAMal)${caisse?.name ? ` (${caisse.name})` : ""} - ${lead.firstName} ${lead.lastName}`);
+      subject = sanitizeHeader(`${isPreVerify ? "⏳ [PRÉ-VÉRIF]" : isPlanSelected ? "🎯 [PLAN CHOISI]" : isVerified ? "✅ [LEAD VÉRIFIÉ]" : "🔥 [NOUVEAU LEAD]"} Assurance Maladie (LAMal)${caisse?.name ? ` (${caisse.name})` : ""} - ${lead.firstName} ${lead.lastName} (${ageLabel} | ${lead.phone})`);
 
       textBody = `
 === RAPPORT COMPLET ASSURANCE MALADIE (LAMal & LCA) ===
 Statut : ${leadStatusLabel}
 Type d'événement : ${type || "health"}
 Horodatage : ${new Date().toISOString()}
+
+--- 0. RÉSUMÉ PRIORITAIRE (OFFRE CHOISIE, TÉLÉPHONE & ÂGE) ---
+${renderTextRows(healthPriorityRows.map(([k, v]) => [k, v]))}
 
 --- 1. COORDONNÉES & PROFIL PERSONNEL ---
 ${renderTextRows(personalRows.map(([k, v]) => [k, v]))}
@@ -764,7 +786,7 @@ ${renderTextRows(situationRows.map(([k, v]) => [k, v]))}
 ${renderTextRows(lcaAndPrefsRows.map(([k, v]) => [k, v]))}
 
 --- 4. OFFRE SÉLECTIONNÉE & ÉCONOMIE ---
-${renderTextRows(selectedOfferRows)}
+${renderTextRows(selectedOfferRows.map(([k, v]) => [k, v]))}
 ${topHealthOffersRows.length > 0 ? `\n--- 5. TOP OFFRES CALCULÉES ---\n${renderTextRows(topHealthOffersRows.map(([k, v]) => [k, v]))}` : ""}
 
 --- 6. RÉCAPITULATIF EXHAUSTIF DE TOUS LES CHAMPS REÇUS ---
@@ -784,6 +806,15 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
           </div>
 
           <div style="padding: 24px; background-color: #FCFAF8;">
+            <div style="margin-bottom: 20px; background-color: #FFF5F2; border: 2px solid #D36D53; border-radius: 12px; padding: 18px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #FAD1C7; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
+                🎯 Résumé Prioritaire — Offre choisie, Téléphone &amp; Âge
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+                ${renderHtmlRows(healthPriorityRows)}
+              </table>
+            </div>
+
             <div style="margin-bottom: 20px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
               <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
                 👤 1. Coordonnées &amp; Profil Personnel
@@ -811,10 +842,19 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
               </table>
             </div>
 
+            <div style="margin-bottom: 20px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
+                💎 4. Détails de l'Offre Sélectionnée &amp; Économie
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+                ${renderHtmlRows(selectedOfferRows)}
+              </table>
+            </div>
+
             ${topHealthOffersRows.length > 0 ? `
               <div style="margin-bottom: 20px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
                 <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
-                  📊 4. Top Offres Calculées pour ce Profil
+                  📊 5. Top Offres Calculées pour ce Profil
                 </h3>
                 <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
                   ${renderHtmlRows(topHealthOffersRows)}
@@ -951,7 +991,12 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
 
       const birthDateRaw = filters?.birthDate || lead.birthDate;
       const computedAge = computeAgeFromBirthDate(birthDateRaw);
-      const finalAge = computedAge ?? (filters?.age || lead.age || null);
+      const finalAge = computedAge ?? (
+        details?.calculatedAge !== undefined && details?.calculatedAge !== null && !Number.isNaN(Number(details.calculatedAge))
+          ? Number(details.calculatedAge)
+          : (filters?.age ?? lead.age ?? null)
+      );
+      const lifeAgeLabel = finalAge !== null ? `${finalAge} ans` : "Non renseigné";
       const birthDisplay = birthDateRaw
         ? `${formatDateCH(birthDateRaw)}${finalAge !== null ? ` (${finalAge} ans)` : ""}`
         : (finalAge !== null ? `${finalAge} ans` : "Non renseignée");
@@ -967,7 +1012,7 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
       const savingFreq = filters?.savingFrequency === "yearly" ? "Annuelle" : "Mensuelle";
       const rawSavingAmt = details?.monthlyAmount ?? filters?.savingAmount;
       const monthlyAmt = rawSavingAmt ? Number(rawSavingAmt) : null;
-      const annualAmt = details?.annualAmount ? Number(details.annualAmount) : (monthlyAmt ? (filters?.savingFrequency === "yearly" ? monthlyAmt : monthlyAmt * 12) : null);
+      const annualAmt = details?.annualAmount ? Number(details.annualAmount) : (monthlyAmt ? monthlyAmt * 12 : null);
       const dur = details?.duration ?? filters?.investmentHorizon ?? filters?.duration;
       const durNum = dur ? Number(dur) : null;
 
@@ -1031,13 +1076,24 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
         ? Number(details.totalTaxSavingsOverTerm)
         : (taxSavingsYr && durNum ? taxSavingsYr * durNum : null);
 
+      const lifePriorityRows: Array<[string, string, boolean?]> = [
+        [assureur ? "🎯 Offre / Compagnie sélectionnée" : "Meilleure compagnie (#1)", `${effectiveAssureur?.name || "Solution 3e Pilier"} (${pillarLabel})`, true],
+        ["Capital projeté / Garanti", `${effectiveAssureur?.expectedSum ? `CHF ${Number(effectiveAssureur.expectedSum).toLocaleString("fr-CH")}.-` : "N/A"} / Garanti: ${effectiveAssureur?.guaranteedSum ? `CHF ${Number(effectiveAssureur.guaranteedSum).toLocaleString("fr-CH")}.-` : "N/A"}`, true],
+        ["Nom & Prénom", `${lead.firstName} ${lead.lastName}`, true],
+        ["Numéro de téléphone", lead.phone, true],
+        ["Âge du client", `${lifeAgeLabel}${birthDateRaw ? ` (né(e) le ${formatDateCH(birthDateRaw)})` : ""}`, true],
+        ["Adresse E-mail", lead.email, true],
+        ["Canton / Épargne / Durée", `${filters?.canton || "N/A"} — ${monthlyAmt ? `CHF ${monthlyAmt}.-/mois` : "N/A"} sur ${durNum || "?"} ans`]
+      ];
+
       const lifePersonalRows: Array<[string, string, boolean?]> = [
         ["Prénom & Nom", `${lead.firstName} ${lead.lastName}`, true],
-        ["Adresse E-mail", lead.email, true],
         ["Téléphone Mobile", lead.phone, true],
-        ["Créneau de rappel", timeSlotLabel],
-        ["Date de naissance / Âge", birthDisplay],
+        ["Adresse E-mail", lead.email, true],
+        ["Âge", lifeAgeLabel, true],
+        ["Date de naissance", birthDisplay],
         ["Date saisie (JJ.MM.AAAA)", details?.typedBirthDate || formatDateCH(birthDateRaw)],
+        ["Créneau de rappel", timeSlotLabel],
         ["Genre", genderLabel],
         ["Canton de résidence", filters?.canton || "Non renseigné", true],
         ["Statut professionnel", empStatusLabel, true],
@@ -1084,10 +1140,10 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
         ["Onglet tri résultats", details?.offersTab || "all"]
       ];
 
-      const lifeOfferRows: Array<[string, string]> = [
-        [assureur ? "Compagnie sélectionnée par le client" : "Meilleure offre calculée (#1)", effectiveAssureur?.name || "Simulation générale"],
+      const lifeOfferRows: Array<[string, string, boolean?]> = [
+        [assureur ? "Compagnie sélectionnée par le client" : "Meilleure offre calculée (#1)", effectiveAssureur?.name || "Simulation générale", true],
         ["Score comparateur", effectiveAssureur?.score ? `${effectiveAssureur.score} / 100` : "N/A"],
-        ["Capital projeté à terme", effectiveAssureur?.expectedSum ? `CHF ${Number(effectiveAssureur.expectedSum).toLocaleString("fr-CH")}.-` : "N/A"],
+        ["Capital projeté à terme", effectiveAssureur?.expectedSum ? `CHF ${Number(effectiveAssureur.expectedSum).toLocaleString("fr-CH")}.-` : "N/A", true],
         ["Capital garanti", effectiveAssureur?.guaranteedSum ? `CHF ${Number(effectiveAssureur.guaranteedSum).toLocaleString("fr-CH")}.-` : "N/A"],
         ["Total capital investi", effectiveAssureur?.totalInvested ? `CHF ${Number(effectiveAssureur.totalInvested).toLocaleString("fr-CH")}.-` : "N/A"],
         ["Gain fiscal annuel estimé", taxSavingsYr ? `CHF ${taxSavingsYr.toLocaleString("fr-CH")}.- / an` : "N/A"],
@@ -1102,13 +1158,16 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
           ])
         : [];
 
-      subject = sanitizeHeader(`${isPreVerify ? "⏳ [PRÉ-VÉRIF]" : isPlanSelected ? "🎯 [PLAN CHOISI]" : isVerified ? "✅ [LEAD VÉRIFIÉ]" : "💎 [NOUVEAU LEAD]"} Prévoyance (3ème Pilier)${assureur?.name ? ` (${assureur.name})` : ""} - ${lead.firstName} ${lead.lastName}`);
+      subject = sanitizeHeader(`${isPreVerify ? "⏳ [PRÉ-VÉRIF]" : isPlanSelected ? "🎯 [PLAN CHOISI]" : isVerified ? "✅ [LEAD VÉRIFIÉ]" : "💎 [NOUVEAU LEAD]"} Prévoyance (3ème Pilier)${assureur?.name ? ` (${assureur.name})` : ""} - ${lead.firstName} ${lead.lastName} (${lifeAgeLabel} | ${lead.phone})`);
 
       textBody = `
 === RAPPORT COMPLET PRÉVOYANCE (3e PILIER) ===
 Statut : ${leadStatusLabel}
 Type d'événement : ${type || "life_pension"}
 Horodatage : ${new Date().toISOString()}
+
+--- 0. RÉSUMÉ PRIORITAIRE (OFFRE CHOISIE, TÉLÉPHONE & ÂGE) ---
+${renderTextRows(lifePriorityRows.map(([k, v]) => [k, v]))}
 
 --- 1. COORDONNÉES & PROFIL PERSONNEL ---
 ${renderTextRows(lifePersonalRows.map(([k, v]) => [k, v]))}
@@ -1123,7 +1182,7 @@ ${renderTextRows(lifeSavingsRows.map(([k, v]) => [k, v]))}
 ${renderTextRows(lifeExistingRows.map(([k, v]) => [k, v]))}
 
 --- 5. OFFRE & COMPAGNIE SÉLECTIONNÉE ---
-${renderTextRows(lifeOfferRows)}
+${renderTextRows(lifeOfferRows.map(([k, v]) => [k, v]))}
 ${topLifeOffersRows.length > 0 ? `\n--- 6. TOP COMPAGNIES SIMULÉES ---\n${renderTextRows(topLifeOffersRows.map(([k, v]) => [k, v]))}` : ""}
 
 --- 7. RÉCAPITULATIF EXHAUSTIF DE TOUS LES CHAMPS REÇUS ---
@@ -1143,6 +1202,15 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
           </div>
 
           <div style="padding: 24px; background-color: #FCFAF8;">
+            <div style="margin-bottom: 20px; background-color: #FFF5F2; border: 2px solid #D36D53; border-radius: 12px; padding: 18px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #FAD1C7; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
+                🎯 Résumé Prioritaire — Offre choisie, Téléphone &amp; Âge
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+                ${renderHtmlRows(lifePriorityRows)}
+              </table>
+            </div>
+
             <div style="margin-bottom: 20px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
               <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
                 👤 1. Coordonnées &amp; Profil Personnel
@@ -1179,10 +1247,19 @@ ${renderTextRows(allRawFieldRows.map(([k, v]) => [k, v]))}
               </table>
             </div>
 
+            <div style="margin-bottom: 20px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
+              <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
+                💎 5. Détails de l'Offre &amp; Compagnie Sélectionnée
+              </h3>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+                ${renderHtmlRows(lifeOfferRows)}
+              </table>
+            </div>
+
             ${topLifeOffersRows.length > 0 ? `
               <div style="margin-bottom: 20px; background-color: #FFFFFF; border: 1px solid #ECE1D4; border-radius: 12px; padding: 18px;">
                 <h3 style="color: #D36D53; font-size: 14px; margin-top: 0; margin-bottom: 12px; border-bottom: 2px solid #F7F1EB; padding-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">
-                  📊 5. Top Offres Simulées
+                  📊 6. Top Offres Simulées
                 </h3>
                 <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
                   ${renderHtmlRows(topLifeOffersRows)}

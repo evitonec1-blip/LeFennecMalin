@@ -2432,6 +2432,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     if (hasCompletedQuizContact) {
       fetch('/api/submit-lead', {
         method: 'POST',
+        keepalive: true,
         headers: {
           'Content-Type': 'application/json',
         },
@@ -2454,7 +2455,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     type: string,
     extra: Record<string, any> = {}
   ) => {
-    const annualAmount = filters.savingFrequency === 'yearly' ? monthlyAmount : monthlyAmount * 12;
+    const annualAmount = monthlyAmount * 12;
     const maxAnnualDeduction = filters.hasSecondPillar ? currentCeilingSalaried : currentCeilingIndependent;
     const bestResult = simulatedResults[0];
     const totalTaxSavingsOverTerm = bestResult?.taxSavingsPerYear ? bestResult.taxSavingsPerYear * duration : 0;

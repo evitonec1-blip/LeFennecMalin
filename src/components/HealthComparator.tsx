@@ -2029,6 +2029,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     if (hasCompletedQuizContact) {
       fetch('/api/submit-lead', {
         method: 'POST',
+        keepalive: true,
         headers: {
           'Content-Type': 'application/json',
         },
