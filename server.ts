@@ -203,6 +203,19 @@ function normalizeTextMatch(val: string): string {
     .trim();
 }
 
+const STREET_TYPE_STOPWORDS = new Set([
+  "rue", "avenue", "ave", "chemin", "boulevard", "blvd", "place", "impasse",
+  "route", "rte", "allee", "sentier", "passage", "quai", "cours", "square",
+  "strasse", "str", "weg", "gasse", "platz", "via", "piazza", "viale", "corso",
+  "les", "des", "aux", "sur", "sous", "par", "pour", "von", "der", "die", "das",
+]);
+
+function extractDistinctiveStreetTokens(street: string): string[] {
+  const tokens = normalizeTextMatch(street).split(" ").filter((t) => t.length >= 3);
+  const distinctive = tokens.filter((t) => !STREET_TYPE_STOPWORDS.has(t));
+  return distinctive.length > 0 ? distinctive : tokens;
+}
+
 function parseGeoAdminAddressLabel(rawHtmlLabel: string): {
   label: string;
   street: string;
@@ -578,181 +591,204 @@ app.get("/api/address/search", async (req, res) => {
   }
 });
 
-app.post("/api/address/validate", async (req, res) => {
-  try {
-    const rawAddr: Partial<StructuredAddress> = req.body?.address || req.body || {};
-    const structure = validateAddressStructure(rawAddr);
-    if (!structure.valid) {
-      return res.status(400).json({
-        valid: false,
-        exists: false,
-        error: structure.firstError,
-        errors: structure.errors,
-        disclaimer: ADDRESS_DISCLAIMER_FR,
-      });
-    }
+async function verifyAddressExistenceOnServer(rawAddr: Partial<StructuredAddress>) {
+  const structure = validateAddressStructure(rawAddr);
+  if (!structure.valid) {
+    return {
+      statusCode: 400,
+      valid: false,
+      exists: false,
+      error: structure.firstError,
+      errors: structure.errors,
+      disclaimer: ADDRESS_DISCLAIMER_FR,
+    };
+  }
 
-    const norm = structure.normalized;
-    const cacheKey = `validate|${norm.country}|${norm.postalCode}|${normalizeTextMatch(norm.street)}|${norm.houseNumber.toLowerCase()}|${normalizeTextMatch(norm.city)}`;
-    const cached = getCachedAddressLookup(cacheKey);
-    if (cached) {
-      return res.json(cached);
-    }
+  const norm = structure.normalized;
+  if (norm.verified && (norm.verificationSource === "geoadmin" || norm.verificationSource === "nominatim")) {
+    return {
+      statusCode: 200,
+      valid: true,
+      exists: true,
+      source: norm.verificationSource,
+      formattedLabel: norm.formattedLabel || formatAddressFr(norm),
+      normalizedAddress: norm,
+      disclaimer: ADDRESS_DISCLAIMER_FR,
+    };
+  }
 
-    const streetTokens = normalizeTextMatch(norm.street).split(" ").filter((t) => t.length >= 3);
-    const numPrefixMatch = norm.houseNumber.match(/^\d+/);
-    const expectedNumDigits = numPrefixMatch ? numPrefixMatch[0] : norm.houseNumber.toLowerCase();
+  const cacheKey = `validate|${norm.country}|${norm.postalCode}|${normalizeTextMatch(norm.street)}|${norm.houseNumber.toLowerCase()}|${normalizeTextMatch(norm.city)}`;
+  const cached = getCachedAddressLookup(cacheKey);
+  if (cached) {
+    return { statusCode: 200, ...cached };
+  }
 
-    if (norm.country === "CH" || norm.country === "LI") {
-      try {
-        const queryText = `${norm.street} ${norm.houseNumber} ${norm.postalCode} ${norm.city}`;
-        const geoUrl = `https://api3.geo.admin.ch/rest/services/api/SearchServer?searchText=${encodeURIComponent(queryText)}&type=locations&origins=address&limit=8`;
-        const upstream = await fetch(geoUrl, { signal: AbortSignal.timeout(5000) });
-        if (!upstream.ok) {
-          throw new Error(`GeoAdmin HTTP ${upstream.status}`);
-        }
-        const payload: any = await upstream.json();
-        const rows = Array.isArray(payload?.results) ? payload.results : [];
+  const streetTokens = extractDistinctiveStreetTokens(norm.street);
+  const numPrefixMatch = norm.houseNumber.match(/^\d+/);
+  const expectedNumDigits = numPrefixMatch ? numPrefixMatch[0] : norm.houseNumber.toLowerCase();
 
-        const matchedRow = rows.find((r: any) => {
-          const parsed = parseGeoAdminAddressLabel(r?.attrs?.label || "");
-          if (parsed.postalCode !== norm.postalCode) return false;
-          const normResultStreet = normalizeTextMatch(parsed.street);
-          const streetMatches =
-            streetTokens.length > 0
-              ? streetTokens.some((tok) => normResultStreet.includes(tok))
-              : normResultStreet === normalizeTextMatch(norm.street);
-          const resultNumDigits = (parsed.houseNumber.match(/^\d+/) || [""])[0];
-          const numberMatches =
-            parsed.houseNumber.toLowerCase() === norm.houseNumber.toLowerCase() ||
-            (Boolean(expectedNumDigits) && resultNumDigits === expectedNumDigits);
-          return streetMatches && numberMatches;
-        });
-
-        if (matchedRow) {
-          const parsed = parseGeoAdminAddressLabel(matchedRow.attrs.label || "");
-          const responsePayload = {
-            valid: true,
-            exists: true,
-            source: "geoadmin" as const,
-            formattedLabel: parsed.label,
-            normalizedAddress: {
-              ...norm,
-              street: parsed.street || norm.street,
-              houseNumber: parsed.houseNumber || norm.houseNumber,
-              postalCode: parsed.postalCode || norm.postalCode,
-              city: parsed.city || norm.city,
-              verified: true,
-              verificationSource: "geoadmin",
-              formattedLabel: parsed.label,
-            },
-            disclaimer: ADDRESS_DISCLAIMER_FR,
-          };
-          setCachedAddressLookup(cacheKey, responsePayload);
-          return res.json(responsePayload);
-        }
-
-        const notFoundPayload = {
-          valid: false,
-          exists: false,
-          source: "geoadmin",
-          error: `L’adresse « ${formatAddressFr(norm)} » est introuvable dans le registre officiel. Vérifiez le numéro, la rue, le NPA et la commune.`,
-          disclaimer: ADDRESS_DISCLAIMER_FR,
-        };
-        setCachedAddressLookup(cacheKey, notFoundPayload);
-        return res.json(notFoundPayload);
-      } catch (err: any) {
-        console.warn("[GeoAdminValidateWarning]", err?.message || err);
-        return res.json({
-          valid: true,
-          exists: false,
-          serviceUnavailable: true,
-          source: "structure_only",
-          normalizedAddress: norm,
-          disclaimer: ADDRESS_DISCLAIMER_FR,
-        });
-      }
-    }
-
-    // Neighboring countries (FR, DE, IT, BE, AT, LU) via Nominatim
+  if (norm.country === "CH" || norm.country === "LI") {
     try {
-      const q = `${norm.houseNumber} ${norm.street}, ${norm.postalCode} ${norm.city}`;
-      const nomUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=${encodeURIComponent(norm.country.toLowerCase())}&q=${encodeURIComponent(q)}&limit=5`;
-      const upstream = await fetch(nomUrl, {
-        headers: {
-          "User-Agent": "LeFennecMalin-LeadValidator/1.0 (https://www.lefennecmalin.ch)",
-          "Accept-Language": "fr",
-        },
-        signal: AbortSignal.timeout(5000),
-      });
+      const queryText = `${norm.street} ${norm.houseNumber} ${norm.postalCode} ${norm.city}`;
+      const geoUrl = `https://api3.geo.admin.ch/rest/services/api/SearchServer?searchText=${encodeURIComponent(queryText)}&type=locations&origins=address&limit=8`;
+      const upstream = await fetch(geoUrl, { signal: AbortSignal.timeout(5000) });
       if (!upstream.ok) {
-        throw new Error(`Nominatim HTTP ${upstream.status}`);
+        throw new Error(`GeoAdmin HTTP ${upstream.status}`);
       }
-      const rows: any[] = await upstream.json();
-      const matched = (Array.isArray(rows) ? rows : []).find((r) => {
-        const a = r?.address || {};
-        const road = normalizeTextMatch(a.road || a.pedestrian || a.residential || "");
-        const postcode = String(a.postcode || "").trim();
+      const payload: any = await upstream.json();
+      const rows = Array.isArray(payload?.results) ? payload.results : [];
+
+      const matchedRow = rows.find((r: any) => {
+        const parsed = parseGeoAdminAddressLabel(r?.attrs?.label || "");
+        if (parsed.postalCode !== norm.postalCode) return false;
+        const normResultStreet = normalizeTextMatch(parsed.street);
+        const matchedTokens = streetTokens.filter((tok) => normResultStreet.includes(tok));
         const streetMatches =
           streetTokens.length > 0
-            ? streetTokens.some((tok) => road.includes(tok))
-            : Boolean(road);
-        const postcodeMatches = !postcode || postcode.startsWith(norm.postalCode.slice(0, 3));
-        return streetMatches && postcodeMatches;
+            ? matchedTokens.length >= Math.ceil(streetTokens.length / 2)
+            : normResultStreet === normalizeTextMatch(norm.street);
+        const resultNumDigits = (parsed.houseNumber.match(/^\d+/) || [""])[0];
+        const numberMatches =
+          parsed.houseNumber.toLowerCase() === norm.houseNumber.toLowerCase() ||
+          (Boolean(expectedNumDigits) && resultNumDigits === expectedNumDigits);
+        return streetMatches && numberMatches;
       });
 
-      if (matched) {
-        const a = matched.address || {};
-        const verifiedLabel = [
-          a.road || norm.street,
-          a.house_number || norm.houseNumber,
-          a.postcode || norm.postalCode,
-          a.city || a.town || a.village || norm.city,
-          getCountryNameFr(norm.country),
-        ]
-          .filter(Boolean)
-          .join(", ");
+      if (matchedRow) {
+        const parsed = parseGeoAdminAddressLabel(matchedRow.attrs.label || "");
         const responsePayload = {
           valid: true,
           exists: true,
-          source: "nominatim" as const,
-          formattedLabel: verifiedLabel,
+          source: "geoadmin" as const,
+          formattedLabel: parsed.label,
           normalizedAddress: {
             ...norm,
-            street: a.road || norm.street,
-            houseNumber: a.house_number || norm.houseNumber,
-            postalCode: a.postcode || norm.postalCode,
-            city: a.city || a.town || a.village || norm.city,
+            street: parsed.street || norm.street,
+            houseNumber: parsed.houseNumber || norm.houseNumber,
+            postalCode: parsed.postalCode || norm.postalCode,
+            city: parsed.city || norm.city,
             verified: true,
-            verificationSource: "nominatim",
-            formattedLabel: verifiedLabel,
+            verificationSource: "geoadmin" as const,
+            formattedLabel: parsed.label,
           },
           disclaimer: ADDRESS_DISCLAIMER_FR,
         };
         setCachedAddressLookup(cacheKey, responsePayload);
-        return res.json(responsePayload);
+        return { statusCode: 200, ...responsePayload };
       }
 
       const notFoundPayload = {
         valid: false,
         exists: false,
-        source: "nominatim",
-        error: `L’adresse « ${formatAddressFr(norm)} » n’a pas pu être localisée. Vérifiez la rue, le numéro et le code postal.`,
+        source: "geoadmin" as const,
+        error: `L’adresse « ${formatAddressFr(norm)} » est introuvable dans le registre officiel. Vérifiez le numéro, la rue, le NPA et la commune.`,
         disclaimer: ADDRESS_DISCLAIMER_FR,
       };
       setCachedAddressLookup(cacheKey, notFoundPayload);
-      return res.json(notFoundPayload);
+      return { statusCode: 200, ...notFoundPayload };
     } catch (err: any) {
-      console.warn("[NominatimValidateWarning]", err?.message || err);
-      return res.json({
+      console.warn("[GeoAdminValidateWarning]", err?.message || err);
+      return {
+        statusCode: 200,
         valid: true,
         exists: false,
         serviceUnavailable: true,
-        source: "structure_only",
+        source: "structure_only" as const,
         normalizedAddress: norm,
         disclaimer: ADDRESS_DISCLAIMER_FR,
-      });
+      };
     }
+  }
+
+  // Neighboring countries (FR, DE, IT, BE, AT, LU) via Nominatim
+  try {
+    const q = `${norm.houseNumber} ${norm.street}, ${norm.postalCode} ${norm.city}`;
+    const nomUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=${encodeURIComponent(norm.country.toLowerCase())}&q=${encodeURIComponent(q)}&limit=5`;
+    const upstream = await fetch(nomUrl, {
+      headers: {
+        "User-Agent": "LeFennecMalin-LeadValidator/1.0 (https://www.lefennecmalin.ch)",
+        "Accept-Language": "fr",
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!upstream.ok) {
+      throw new Error(`Nominatim HTTP ${upstream.status}`);
+    }
+    const rows: any[] = await upstream.json();
+    const matched = (Array.isArray(rows) ? rows : []).find((r) => {
+      const a = r?.address || {};
+      const road = normalizeTextMatch(a.road || a.pedestrian || a.residential || "");
+      const postcode = String(a.postcode || "").trim();
+      const matchedTokens = streetTokens.filter((tok) => road.includes(tok));
+      const streetMatches =
+        streetTokens.length > 0
+          ? matchedTokens.length >= Math.ceil(streetTokens.length / 2)
+          : Boolean(road);
+      const postcodeMatches = !postcode || postcode.startsWith(norm.postalCode.slice(0, 3));
+      return streetMatches && postcodeMatches;
+    });
+
+    if (matched) {
+      const a = matched.address || {};
+      const verifiedLabel = [
+        a.road || norm.street,
+        a.house_number || norm.houseNumber,
+        a.postcode || norm.postalCode,
+        a.city || a.town || a.village || norm.city,
+        getCountryNameFr(norm.country),
+      ]
+        .filter(Boolean)
+        .join(", ");
+      const responsePayload = {
+        valid: true,
+        exists: true,
+        source: "nominatim" as const,
+        formattedLabel: verifiedLabel,
+        normalizedAddress: {
+          ...norm,
+          street: a.road || norm.street,
+          houseNumber: a.house_number || norm.houseNumber,
+          postalCode: a.postcode || norm.postalCode,
+          city: a.city || a.town || a.village || norm.city,
+          verified: true,
+          verificationSource: "nominatim" as const,
+          formattedLabel: verifiedLabel,
+        },
+        disclaimer: ADDRESS_DISCLAIMER_FR,
+      };
+      setCachedAddressLookup(cacheKey, responsePayload);
+      return { statusCode: 200, ...responsePayload };
+    }
+
+    const notFoundPayload = {
+      valid: false,
+      exists: false,
+      source: "nominatim" as const,
+      error: `L’adresse « ${formatAddressFr(norm)} » n’a pas pu être localisée. Vérifiez la rue, le numéro et le code postal.`,
+      disclaimer: ADDRESS_DISCLAIMER_FR,
+    };
+    setCachedAddressLookup(cacheKey, notFoundPayload);
+    return { statusCode: 200, ...notFoundPayload };
+  } catch (err: any) {
+    console.warn("[NominatimValidateWarning]", err?.message || err);
+    return {
+      statusCode: 200,
+      valid: true,
+      exists: false,
+      serviceUnavailable: true,
+      source: "structure_only" as const,
+      normalizedAddress: norm,
+      disclaimer: ADDRESS_DISCLAIMER_FR,
+    };
+  }
+}
+
+app.post("/api/address/validate", async (req, res) => {
+  try {
+    const rawAddr: Partial<StructuredAddress> = req.body?.address || req.body || {};
+    const result = await verifyAddressExistenceOnServer(rawAddr);
+    const { statusCode, ...payload } = result;
+    return res.status(statusCode).json(payload);
   } catch (error: any) {
     console.error("[AddressValidateError]", error);
     return res.status(500).json({ valid: false, error: "Erreur lors de la validation de l'adresse." });
@@ -976,7 +1012,7 @@ app.post("/api/submit-lead", async (req, res) => {
           city: lead.city || lead.commune || filters?.commune || "",
           country: lead.country || "CH",
         };
-    const addrCheck = validateAddressStructure(rawAddressInput);
+    let addrCheck = validateAddressStructure(rawAddressInput);
     if (!addrCheck.valid) {
       return res.status(400).json({
         error: addrCheck.firstError || "Adresse postale complète obligatoire (numéro, rue, code postal, ville, pays).",
@@ -984,6 +1020,22 @@ app.post("/api/submit-lead", async (req, res) => {
         errors: addrCheck.errors,
         code: "INVALID_ADDRESS"
       });
+    }
+
+    if (!addrCheck.normalized.verified) {
+      const existenceCheck = await verifyAddressExistenceOnServer(addrCheck.normalized);
+      if (existenceCheck.exists && existenceCheck.normalizedAddress) {
+        addrCheck = {
+          ...addrCheck,
+          normalized: existenceCheck.normalizedAddress,
+        };
+      } else if (!existenceCheck.exists && !existenceCheck.serviceUnavailable) {
+        return res.status(400).json({
+          error: existenceCheck.error || "L'adresse saisie n'a pas été trouvée dans le registre officiel.",
+          field: "address",
+          code: "ADDRESS_NOT_FOUND"
+        });
+      }
     }
 
     // 3. Idempotency & Duplicate Prevention
@@ -1114,6 +1166,7 @@ app.post("/api/submit-lead", async (req, res) => {
       const sortByMap: Record<string, string> = {
         price: "Prix le plus bas",
         rating: "Note de satisfaction client",
+        name: "Ordre alphabétique",
         popularity: "Popularité de la caisse"
       };
       const sortByLabel = sortByMap[filters?.sortBy] || "Prix le plus bas";
@@ -1578,6 +1631,9 @@ Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
       };
       const offersTabMap: Record<string, string> = {
         all: "Toutes les offres",
+        yield: "Rendement maximum (Actions)",
+        guaranteed: "Sécurité & capital garanti",
+        partner: "Partenaires recommandés",
         insurance: "Assurances-vie",
         bank: "Banques & Solutions numériques",
         savings: "Épargne / Compte",

@@ -52,7 +52,7 @@ import gsap from 'gsap';
 import CompanyLogo from './CompanyLogo';
 import StructuredContactFields from './StructuredContactFields';
 import { validateInternationalPhone } from '../utils/phoneValidation';
-import { StructuredAddress, validateAddressStructure } from '../utils/addressValidation';
+import { StructuredAddress, validateAddressStructure, verifyRealAddressOnServer } from '../utils/addressValidation';
 import { computeHealthSavings } from '../utils/savingsCalculator';
 import { dispatchVerificationCode, verifyVerificationCode } from '../utils/verificationService';
 
@@ -2042,6 +2042,14 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
         updated.isExpecting = false;
       }
 
+      // If no existing Swiss health insurer (new arrival), clear current insurer fields cleanly
+      if (key === 'hasCurrentInsurer' && value === false) {
+        updated.currentInsurerId = undefined;
+        updated.currentPremium = undefined;
+        updated.yearsWithCurrent = undefined;
+        updated.terminationOption = undefined;
+      }
+
       // If no supplementary insurance is requested, reset LCA and health declaration fields cleanly
       if (key === 'supplementaryType' && value === 'none') {
         updated.hospitalDivision = 'none';
@@ -2077,6 +2085,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     type: string,
     extra: Record<string, any> = {}
   ) => {
+    const { normalizedAddress, ...restExtra } = extra;
     const hasInsurer = filters.hasCurrentInsurer === true;
     const resolvedCaisseId = hasInsurer ? (filters.currentInsurerId || currentCaisseId || undefined) : undefined;
     const currentCaisseName = hasInsurer && resolvedCaisseId
@@ -2086,15 +2095,16 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
       hasInsurer && (filters.currentPremium ?? currentPremiumInput) > 0
         ? (filters.currentPremium || currentPremiumInput)
         : 0;
-    const effectiveCommune = selectedLocality || resolvedInfo?.city || address.city || "";
+    const effectiveAddress: StructuredAddress = normalizedAddress || address;
+    const effectiveCommune = selectedLocality || resolvedInfo?.city || effectiveAddress.city || "";
     const effectiveServicePref = filters.servicePreference || "hybrid";
     const effectiveServiceImp = filters.clientServiceImportance || "medium";
     const effectiveBudget = filters.maxMonthlyBudget || 450;
     const effectiveTermination = hasInsurer ? (filters.terminationOption || "december") : undefined;
 
     const phoneValidation = validateInternationalPhone(formData.phone, phoneDialCode);
-    const addrValidation = validateAddressStructure(address);
-    const chosenCaisse = extra.caisse || bestValueCaisse;
+    const addrValidation = validateAddressStructure(effectiveAddress);
+    const chosenCaisse = restExtra.caisse || bestValueCaisse;
     const offerSavings = computeHealthSavings({
       hasCurrentInsurer: filters.hasCurrentInsurer,
       userProvidedCurrentPremium: userHasEditedCurrentPremium,
@@ -2170,7 +2180,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
         topOffers,
         consentAccepted: modalConsentAccepted || consentAccepted,
       },
-      ...extra,
+      ...restExtra,
     };
   };
 
@@ -2181,7 +2191,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
       return;
     }
     const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
-    if (!phoneCheck.valid) {
+    if (!phoneCheck.valid || !phoneCheck.e164) {
       setFormError(phoneCheck.error || "Veuillez saisir un numéro de téléphone international valide.");
       return;
     }
@@ -2195,6 +2205,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
       return;
     }
 
+    setFormData((p) => ({ ...p, phone: phoneCheck.e164! }));
     setFormError(null);
     if (hasSubmittedLeadRef.current) {
       setFormSubmitted(true);
@@ -2203,12 +2214,34 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
 
     setIsSubmittingModal(true);
     try {
+      let verifiedAddress = address;
+      if (!verifiedAddress.verified) {
+        const realAddr = await verifyRealAddressOnServer(verifiedAddress);
+        if (!realAddr.exists && !realAddr.serviceUnavailable) {
+          setFormError(
+            realAddr.error ||
+              "Adresse introuvable dans le registre officiel. Veuillez sélectionner une adresse réelle."
+          );
+          setIsSubmittingModal(false);
+          return;
+        }
+        if (realAddr.normalizedAddress) {
+          verifiedAddress = realAddr.normalizedAddress;
+          setAddress(realAddr.normalizedAddress);
+        }
+      }
+
       const res = await fetch('/api/submit-lead/', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(buildHealthLeadPayload('health_plan_selected', { caisse: selectedCaisse }))
+        body: JSON.stringify(
+          buildHealthLeadPayload('health_plan_selected', {
+            caisse: selectedCaisse,
+            normalizedAddress: verifiedAddress,
+          })
+        ),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -3660,6 +3693,21 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                     setIsSendingCode(true);
 
                                     try {
+                                      if (!address.verified) {
+                                        const realAddr = await verifyRealAddressOnServer(address);
+                                        if (!realAddr.exists && !realAddr.serviceUnavailable) {
+                                          setVerificationError(
+                                            realAddr.error ||
+                                              "Adresse introuvable dans le registre officiel. Veuillez sélectionner une adresse réelle."
+                                          );
+                                          setIsSendingCode(false);
+                                          return;
+                                        }
+                                        if (realAddr.normalizedAddress) {
+                                          setAddress(realAddr.normalizedAddress);
+                                        }
+                                      }
+
                                       const { ok, data } = await dispatchVerificationCode({
                                         channel: 'email',
                                         email: formData.email,

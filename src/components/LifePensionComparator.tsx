@@ -11,7 +11,7 @@ import { useLanguage } from '../i18n/LanguageContext';
 import { teleportToTop } from '../utils/scrollUtils';
 import StructuredContactFields from './StructuredContactFields';
 import { validateInternationalPhone } from '../utils/phoneValidation';
-import { StructuredAddress, validateAddressStructure } from '../utils/addressValidation';
+import { StructuredAddress, validateAddressStructure, verifyRealAddressOnServer } from '../utils/addressValidation';
 import { dispatchVerificationCode, verifyVerificationCode } from '../utils/verificationService';
 import fenyWinking from '../assets/images/Gemini_Generated_Image_qxhpmlqxhpmlqxhp.png';
 import fenyThinking from '../assets/images/feny_thinking_1783331247759.jpg';
@@ -2608,6 +2608,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     type: string,
     extra: Record<string, any> = {}
   ) => {
+    const { normalizedAddress, ...restExtra } = extra;
     const annualAmount = monthlyAmount * 12;
     const isUnemployed = filters.employmentStatus === 'unemployed';
     const maxAnnualDeduction = isUnemployed
@@ -2626,7 +2627,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     }));
 
     const phoneValidation = validateInternationalPhone(formData.phone, phoneDialCode);
-    const addrValidation = validateAddressStructure(address);
+    const addrValidation = validateAddressStructure(normalizedAddress || address);
 
     return {
       type,
@@ -2676,7 +2677,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
         topOffers,
         consentAccepted: modalConsentAccepted || consentAccepted,
       },
-      ...extra,
+      ...restExtra,
     };
   };
 
@@ -2686,7 +2687,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     verifiedEmailRef.current === formData.email.trim().toLowerCase()
   );
 
-  const submitVerifiedLifeLead = async () => {
+  const submitVerifiedLifeLead = async (normalizedAddress?: StructuredAddress) => {
     if (hasSubmittedLeadRef.current) {
       setFormSubmitted(true);
       return;
@@ -2702,6 +2703,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
         body: JSON.stringify(
           buildLifeLeadPayload('life_plan_selected', {
             assureur: selectedAssureur,
+            normalizedAddress,
           })
         ),
       });
@@ -2745,13 +2747,45 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     setFormError(null);
 
     if (isModalEmailAlreadyVerified) {
-      await submitVerifiedLifeLead();
+      setIsSubmittingModal(true);
+      let verifiedAddress = address;
+      if (!verifiedAddress.verified) {
+        const realAddr = await verifyRealAddressOnServer(verifiedAddress);
+        if (!realAddr.exists && !realAddr.serviceUnavailable) {
+          setFormError(
+            realAddr.error ||
+              "Adresse introuvable dans le registre officiel. Veuillez sélectionner une adresse réelle."
+          );
+          setIsSubmittingModal(false);
+          return;
+        }
+        if (realAddr.normalizedAddress) {
+          verifiedAddress = realAddr.normalizedAddress;
+          setAddress(realAddr.normalizedAddress);
+        }
+      }
+      await submitVerifiedLifeLead(verifiedAddress);
       return;
     }
 
     setModalIsSendingCode(true);
 
     try {
+      if (!address.verified) {
+        const realAddr = await verifyRealAddressOnServer(address);
+        if (!realAddr.exists && !realAddr.serviceUnavailable) {
+          setFormError(
+            realAddr.error ||
+              "Adresse introuvable dans le registre officiel. Veuillez sélectionner une adresse réelle."
+          );
+          setModalIsSendingCode(false);
+          return;
+        }
+        if (realAddr.normalizedAddress) {
+          setAddress(realAddr.normalizedAddress);
+        }
+      }
+
       const { ok, data } = await dispatchVerificationCode({
         channel: 'email',
         email: formData.email,
@@ -4124,6 +4158,21 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                     setIsSendingCode(true);
 
                                     try {
+                                      if (!address.verified) {
+                                        const realAddr = await verifyRealAddressOnServer(address);
+                                        if (!realAddr.exists && !realAddr.serviceUnavailable) {
+                                          setVerificationError(
+                                            realAddr.error ||
+                                              "Adresse introuvable dans le registre officiel. Veuillez sélectionner une adresse réelle."
+                                          );
+                                          setIsSendingCode(false);
+                                          return;
+                                        }
+                                        if (realAddr.normalizedAddress) {
+                                          setAddress(realAddr.normalizedAddress);
+                                        }
+                                      }
+
                                       const { ok, data } = await dispatchVerificationCode({
                                         channel: 'email',
                                         email: formData.email,

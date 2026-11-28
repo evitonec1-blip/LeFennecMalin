@@ -181,3 +181,70 @@ export function formatAddressFr(addr?: Partial<StructuredAddress> | null): strin
   const parts = [streetLine, cityLine, countryLabel].filter(Boolean);
   return parts.length > 0 ? parts.join(', ') : 'Non renseignée';
 }
+
+export interface RealAddressVerificationResult {
+  valid: boolean;
+  exists: boolean;
+  serviceUnavailable?: boolean;
+  normalizedAddress?: StructuredAddress;
+  error?: string;
+}
+
+/**
+ * Calls the backend address verification endpoint (GeoAdmin CH/LI or Nominatim EU)
+ * to confirm that a street, house number, postal code, and city actually exist.
+ */
+export async function verifyRealAddressOnServer(
+  addr: StructuredAddress
+): Promise<RealAddressVerificationResult> {
+  if (addr.verified) {
+    return { valid: true, exists: true, normalizedAddress: addr };
+  }
+  const structure = validateAddressStructure(addr);
+  if (!structure.valid) {
+    return { valid: false, exists: false, error: structure.firstError };
+  }
+  try {
+    const res = await fetch('/api/address/validate/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ address: structure.normalized }),
+    });
+    const data = await res.json();
+    if (res.ok && data.valid && data.exists && data.normalizedAddress) {
+      return {
+        valid: true,
+        exists: true,
+        normalizedAddress: {
+          ...data.normalizedAddress,
+          verified: true,
+          verificationSource: data.source || 'geoadmin',
+          formattedLabel: data.formattedLabel,
+        },
+      };
+    }
+    if (data.serviceUnavailable) {
+      return {
+        valid: true,
+        exists: false,
+        serviceUnavailable: true,
+        normalizedAddress: structure.normalized,
+      };
+    }
+    return {
+      valid: false,
+      exists: false,
+      error:
+        data.error ||
+        'Adresse introuvable dans le registre officiel. Veuillez vérifier le numéro, la rue, le code postal et la commune.',
+    };
+  } catch {
+    return {
+      valid: true,
+      exists: false,
+      serviceUnavailable: true,
+      normalizedAddress: structure.normalized,
+    };
+  }
+}
+
