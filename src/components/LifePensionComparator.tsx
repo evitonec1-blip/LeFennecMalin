@@ -2611,11 +2611,14 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     const { normalizedAddress, ...restExtra } = extra;
     const annualAmount = monthlyAmount * 12;
     const isUnemployed = filters.employmentStatus === 'unemployed';
-    const maxAnnualDeduction = isUnemployed
+    const maxAnnualDeduction = isUnemployed || filters.type === '3b'
       ? 0
       : (filters.hasSecondPillar ? currentCeilingSalaried : currentCeilingIndependent);
     const bestResult = simulatedResults[0];
-    const totalTaxSavingsOverTerm = bestResult?.taxSavingsPerYear ? bestResult.taxSavingsPerYear * duration : 0;
+    const targetAssureur = restExtra.assureur || bestResult;
+    const totalTaxSavingsOverTerm = targetAssureur?.taxSavingsPerYear !== undefined && targetAssureur?.taxSavingsPerYear !== null
+      ? Math.round(Number(targetAssureur.taxSavingsPerYear) * duration * 100) / 100
+      : 0;
     const topOffers = simulatedResults.slice(0, 5).map((o) => ({
       id: o.id,
       name: o.name,

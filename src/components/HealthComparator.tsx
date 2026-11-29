@@ -3335,7 +3335,9 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                         { id: 'hasRiskySports', label: ui.needSports, desc: ui.needSportsDesc },
                                         { id: 'hasFrequentTravel', label: ui.needTravel, desc: ui.needTravelDesc },
                                         { id: 'isExpecting', label: ui.needMaternity, desc: ui.needMaternityDesc }
-                                      ].map((needOpt) => {
+                                      ]
+                                        .filter((needOpt) => !(needOpt.id === 'isExpecting' && filters.gender === 'M'))
+                                        .map((needOpt) => {
                                         const isChecked = !!(filters as any)[needOpt.id];
                                         return (
                                           <button
@@ -4037,6 +4039,9 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                         onChange={(e) => {
                           const newId = e.target.value;
                           setCurrentCaisseId(newId);
+                          if (newId && filters.hasCurrentInsurer !== true) {
+                            handleFilterChange('hasCurrentInsurer', true);
+                          }
                           handleFilterChange('currentInsurerId', newId || undefined);
                         }}
                         className="w-full bg-white border border-fennec-cream/70 rounded-xl px-2.5 py-1.5 text-xs text-fennec-dark font-medium focus:outline-none focus:border-fennec-tan"
@@ -4061,6 +4066,9 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                           const val = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value));
                           setCurrentPremiumInput(val);
                           setUserHasEditedCurrentPremium(val > 0);
+                          if (val > 0 && filters.hasCurrentInsurer !== true) {
+                            handleFilterChange('hasCurrentInsurer', true);
+                          }
                           handleFilterChange('currentPremium', val > 0 ? val : undefined);
                         }}
                         className="w-full bg-white border border-fennec-cream/70 rounded-xl px-2.5 py-1.5 text-xs text-fennec-dark font-bold focus:outline-none focus:border-fennec-tan"

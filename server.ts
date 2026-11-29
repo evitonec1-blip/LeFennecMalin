@@ -1194,8 +1194,15 @@ app.post("/api/submit-lead", async (req, res) => {
             : (finalAge !== null ? `${finalAge} ans` : "Non spécifiée"));
 
       // Strict Section 2 conditional consistency: if hasCurrentInsurer === false, current insurer fields are N/A
-      const hasCurrentInsurer = filters?.hasCurrentInsurer;
-      const isNewArrival = hasCurrentInsurer === false;
+      const hasCurrentInsurerRaw = filters?.hasCurrentInsurer;
+      const isNewArrival =
+        hasCurrentInsurerRaw === false ||
+        hasCurrentInsurerRaw === "false" ||
+        hasCurrentInsurerRaw === "no" ||
+        hasCurrentInsurerRaw === "non";
+      const hasCurrentInsurer = isNewArrival
+        ? false
+        : (hasCurrentInsurerRaw === true || hasCurrentInsurerRaw === "true" || hasCurrentInsurerRaw === "yes" || hasCurrentInsurerRaw === "oui" ? true : undefined);
       const hasCurrentLabel = formatBoolFr(
         hasCurrentInsurer,
         "Oui, déjà assuré(e) en Suisse",
@@ -1232,7 +1239,20 @@ app.post("/api/submit-lead", async (req, res) => {
         confort: "Confort (Médecines douces + Dentaire)",
         premium: "Premium (Complète + Privé / International)"
       };
-      const suppLevelLabel = suppLevelMap[filters?.supplementaryType] || (Array.isArray(filters?.supplementaryInsurances) && filters.supplementaryInsurances.length > 0 ? filters.supplementaryInsurances.join(", ") : "Aucune (LAMal de base uniquement)");
+      const suppItemMap: Record<string, string> = {
+        alternative: "Médecines douces / alternatives",
+        dental: "Soins dentaires / orthodontie",
+        sports: "Sports à risque / montagne",
+        travel: "Voyages fréquents / étranger",
+        maternity: "Maternité / grossesse",
+        hospital: "Division hospitalière",
+        glasses: "Lunettes & optique",
+      };
+      const suppLevelLabel =
+        suppLevelMap[filters?.supplementaryType] ||
+        (Array.isArray(filters?.supplementaryInsurances) && filters.supplementaryInsurances.length > 0
+          ? filters.supplementaryInsurances.map((s: string) => suppItemMap[s] || s).join(", ")
+          : "Aucune (LAMal de base uniquement)");
       const hospitalMap: Record<string, string> = {
         none: "Aucune (Division commune LAMal)",
         commune: "Division commune toute la Suisse",
@@ -1252,7 +1272,8 @@ app.post("/api/submit-lead", async (req, res) => {
         if (filters?.isExpecting && filters?.gender !== "M") suppNeedsList.push("Maternité / grossesse prévue");
         if (Array.isArray(filters?.supplementaryInsurances)) {
           for (const item of filters.supplementaryInsurances) {
-            if (!suppNeedsList.includes(item)) suppNeedsList.push(item);
+            const label = suppItemMap[item] || item;
+            if (!suppNeedsList.includes(label)) suppNeedsList.push(label);
           }
         }
       }
@@ -1627,7 +1648,8 @@ Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
         young: "Jeune actif / Début de carrière",
         family: "Famille / Parent",
         career: "Carrière / Cadre",
-        senior: "Pré-retraite (50 ans et +)"
+        senior: "Pré-retraite (50 ans et +)",
+        independent: "Indépendant(e)"
       };
       const offersTabMap: Record<string, string> = {
         all: "Toutes les offres",
@@ -1721,15 +1743,23 @@ Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
 
       const maxDeductDisplay = isUnemployed
         ? "Non applicable (Pilier 3a réservé aux revenus soumis à l'AVS)"
-        : (details?.maxAnnualDeduction && Number(details.maxAnnualDeduction) > 0
-            ? `CHF ${Number(details.maxAnnualDeduction).toLocaleString("fr-CH")}.- / an`
-            : "Selon statut professionnel");
+        : pillarTypeRaw === "3b"
+          ? "Non applicable (Pilier 3b libre sans plafond fiscal 3a)"
+          : (details?.maxAnnualDeduction && Number(details.maxAnnualDeduction) > 0
+              ? `CHF ${Number(details.maxAnnualDeduction).toLocaleString("fr-CH")}.- / an`
+              : "Selon statut professionnel");
 
       const effectiveAssureur = assureur || details?.bestAssureur || null;
-      const taxSavingsYr = effectiveAssureur?.taxSavingsPerYear ? Number(effectiveAssureur.taxSavingsPerYear) : null;
-      const totalTaxSavings = details?.totalTaxSavingsOverTerm
-        ? Number(details.totalTaxSavingsOverTerm)
-        : (taxSavingsYr && durNum ? taxSavingsYr * durNum : null);
+      const taxSavingsYr =
+        effectiveAssureur?.taxSavingsPerYear !== undefined && effectiveAssureur?.taxSavingsPerYear !== null
+          ? Math.max(0, Number(effectiveAssureur.taxSavingsPerYear))
+          : null;
+      const totalTaxSavings =
+        taxSavingsYr !== null && durNum
+          ? Math.round(taxSavingsYr * durNum * 100) / 100
+          : (details?.totalTaxSavingsOverTerm !== undefined && details?.totalTaxSavingsOverTerm !== null
+              ? Math.max(0, Number(details.totalTaxSavingsOverTerm))
+              : null);
 
       const lifePriorityRows: Array<[string, string, boolean?]> = [
         [assureur ? "🎯 Offre / Compagnie sélectionnée" : "Meilleure compagnie (#1)", `${effectiveAssureur?.name || "Solution 3e Pilier"} (${pillarLabel})`, true],
@@ -1806,8 +1836,8 @@ Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
         ["Capital projeté à terme", effectiveAssureur?.expectedSum ? `CHF ${Number(effectiveAssureur.expectedSum).toLocaleString("fr-CH")}.-` : "Non disponible", true],
         ["Capital garanti", effectiveAssureur?.guaranteedSum ? `CHF ${Number(effectiveAssureur.guaranteedSum).toLocaleString("fr-CH")}.-` : "Non disponible"],
         ["Total capital investi", effectiveAssureur?.totalInvested ? `CHF ${Number(effectiveAssureur.totalInvested).toLocaleString("fr-CH")}.-` : "Non disponible"],
-        ["Économie fiscale annuelle estimée", taxSavingsYr && !isUnemployed ? `CHF ${taxSavingsYr.toLocaleString("fr-CH")}.- / an` : (isUnemployed ? "Non applicable (sans revenu AVS)" : "Non disponible")],
-        ["Économie fiscale totale estimée", totalTaxSavings && !isUnemployed ? `CHF ${totalTaxSavings.toLocaleString("fr-CH")}.- sur ${durNum || "?"} ans` : (isUnemployed ? "Non applicable" : "Non disponible")]
+        ["Économie fiscale annuelle estimée", isUnemployed ? "Non applicable (sans revenu AVS)" : (taxSavingsYr !== null ? (taxSavingsYr === 0 && pillarTypeRaw === "3b" ? "CHF 0.- / an (Pilier 3b non déductible dans ce canton)" : `CHF ${taxSavingsYr.toLocaleString("fr-CH")}.- / an`) : "Non disponible")],
+        ["Économie fiscale totale estimée", isUnemployed ? "Non applicable" : (totalTaxSavings !== null ? `CHF ${totalTaxSavings.toLocaleString("fr-CH")}.- sur ${durNum || "?"} ans` : "Non disponible")]
       ];
 
       const topLifeOffersRows: Array<[string, string, boolean?]> = Array.isArray(details?.topOffers)
