@@ -30,6 +30,7 @@ interface StructuredContactFieldsProps {
   onPhoneChange: (e164OrRaw: string, dialCode: string) => void;
   address: StructuredAddress;
   onAddressChange: (updated: StructuredAddress) => void;
+  verifiedPhoneE164?: string | null;
   compact?: boolean;
   showDisclaimer?: boolean;
 }
@@ -40,6 +41,7 @@ export default function StructuredContactFields({
   onPhoneChange,
   address,
   onAddressChange,
+  verifiedPhoneE164 = null,
   compact = false,
   showDisclaimer = true,
 }: StructuredContactFieldsProps) {
@@ -224,10 +226,20 @@ export default function StructuredContactFields({
     <div ref={wrapperRef} className={compact ? 'space-y-3 text-left' : 'space-y-4 text-left'}>
       {/* TELEPHONE INTERNATIONAL (E.164) */}
       <div className="space-y-1.5">
-        <label className="text-[10px] font-black text-fennec-brown uppercase tracking-wider flex items-center gap-1.5">
-          <Phone className="w-3 h-3 text-fennec-terracotta" />
-          <span>Téléphone (format international obligatoire) *</span>
-        </label>
+        <div className="flex items-center justify-between gap-2">
+          <label className="text-[10px] font-black text-fennec-brown uppercase tracking-wider flex items-center gap-1.5">
+            <Phone className="w-3 h-3 text-fennec-terracotta" />
+            <span>Téléphone (format international obligatoire) *</span>
+          </label>
+          {verifiedPhoneE164 &&
+            currentPhoneCheck?.valid &&
+            currentPhoneCheck.e164 === verifiedPhoneE164 && (
+              <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                <CheckCircle2 className="w-3 h-3 shrink-0" />
+                Vérifié par SMS
+              </span>
+            )}
+        </div>
         <div className="flex gap-2">
           <select
             aria-label="Indicatif pays"

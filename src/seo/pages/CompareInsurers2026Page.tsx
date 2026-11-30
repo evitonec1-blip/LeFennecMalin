@@ -47,6 +47,7 @@ import { INSURERS_SEO_DATA, InsurerSEOData } from '../data/insurersData';
 import RelatedContent from '../components/RelatedContent';
 import InsurerCrossLinks from '../components/InsurerCrossLinks';
 import CantonCrossLinks from '../components/CantonCrossLinks';
+import { computeHealthSavings } from '../../utils/savingsCalculator';
 
 interface Props {
   onNavigate: (tab: AppTab | string) => void;
@@ -215,9 +216,21 @@ export default function CompareInsurers2026Page({ onNavigate, onStartComparison 
     });
   }, [selectedCanton, selectedFranchise, selectedModel, selectedAge, sortBy]);
 
-  const cheapestCalculated = insurersList[0]?.calculatedPremium || 300;
-  const potentialMonthlySavings = Math.max(0, currentPremiumInput - cheapestCalculated);
-  const potentialYearlySavings = Math.round(potentialMonthlySavings * 12);
+  const cheapestCalculated = useMemo(() => {
+    if (insurersList.length === 0) return 300;
+    return Math.min(...insurersList.map((i) => i.calculatedPremium));
+  }, [insurersList]);
+
+  const heroSavings = useMemo(
+    () =>
+      computeHealthSavings({
+        hasCurrentInsurer: true,
+        userProvidedCurrentPremium: true,
+        currentPremium: currentPremiumInput,
+        proposedPremium: cheapestCalculated,
+      }),
+    [currentPremiumInput, cheapestCalculated]
+  );
 
   const structured = [
     organizationSchema,
@@ -338,13 +351,32 @@ export default function CompareInsurers2026Page({ onNavigate, onStartComparison 
               {/* Savings Results Card */}
               <div className="lg:col-span-5 bg-white/10 backdrop-blur-md rounded-2xl p-6 border border-white/15 text-center">
                 <div className="text-xs uppercase tracking-wider text-fennec-cream/70 font-semibold mb-1">
-                  Votre économie estimée en 2026
+                  {heroSavings.status === 'more_expensive'
+                    ? 'Surcoût annuel vs votre prime actuelle'
+                    : 'ÉCONOMIE ANNUELLE ESTIMÉE'}
                 </div>
-                <div className="text-3xl sm:text-4xl font-extrabold text-emerald-400 font-display">
-                  + CHF {potentialYearlySavings.toLocaleString('fr-CH')}.-
+                <div className={`text-3xl sm:text-4xl font-extrabold font-display ${
+                  heroSavings.status === 'positive'
+                    ? 'text-emerald-400'
+                    : heroSavings.status === 'more_expensive'
+                      ? 'text-amber-300'
+                      : 'text-white'
+                }`}>
+                  {heroSavings.status === 'positive'
+                    ? `+ ${heroSavings.annualFormatted}`
+                    : heroSavings.annualFormatted}
                 </div>
-                <div className="text-xs text-fennec-cream/70 mt-1">
-                  soit env. <strong>CHF {Math.round(potentialMonthlySavings)}.-</strong> d'économies chaque mois
+                <div className="text-xs text-fennec-cream/80 mt-2 space-y-0.5">
+                  <div>
+                    Prime actuelle : <strong>{heroSavings.currentFormatted}/mois</strong> • Meilleure offre : <strong>{heroSavings.proposedFormatted}/mois</strong>
+                  </div>
+                  <div>
+                    {heroSavings.status === 'more_expensive' ? (
+                      <>Surcoût mensuel : <strong>{heroSavings.monthlyFormatted}/mois</strong></>
+                    ) : (
+                      <>Économie mensuelle : <strong>{heroSavings.monthlyFormatted}</strong></>
+                    )}
+                  </div>
                 </div>
 
                 <button
@@ -468,7 +500,14 @@ export default function CompareInsurers2026Page({ onNavigate, onStartComparison 
 
             {/* Insurers Comparison Table / Cards */}
             <div className="space-y-4">
-              {insurersList.map((insurer, idx) => (
+              {insurersList.map((insurer, idx) => {
+                const offerSavings = computeHealthSavings({
+                  hasCurrentInsurer: true,
+                  userProvidedCurrentPremium: true,
+                  currentPremium: currentPremiumInput,
+                  proposedPremium: insurer.calculatedPremium,
+                });
+                return (
                 <div
                   key={insurer.id}
                   className={`p-5 sm:p-6 rounded-2xl border transition-all duration-200 hover:shadow-md ${
@@ -553,8 +592,40 @@ export default function CompareInsurers2026Page({ onNavigate, onStartComparison 
                       </div>
                     </div>
                   </div>
+
+                  {/* Individual Per-Offer Savings Strip */}
+                  {offerSavings.comparable && (
+                    <div className={`mt-4 rounded-xl px-3.5 py-2.5 border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs ${
+                      offerSavings.status === 'positive'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                        : offerSavings.status === 'more_expensive'
+                          ? 'bg-amber-50 border-amber-200 text-amber-950'
+                          : 'bg-gray-50 border-gray-200 text-gray-800'
+                    }`}>
+                      <div className="flex flex-wrap gap-x-4 gap-y-1">
+                        <span>Prime actuelle : <strong>{offerSavings.currentFormatted}/mois</strong></span>
+                        <span>Nouvelle prime : <strong>{offerSavings.proposedFormatted}/mois</strong></span>
+                        <span>
+                          {offerSavings.status === 'more_expensive' ? 'Surcoût mensuel' : 'Économie mensuelle'} :{' '}
+                          <strong>{offerSavings.monthlyFormatted}</strong>
+                        </span>
+                      </div>
+                      <span className={`font-display font-bold px-2.5 py-1 rounded-lg text-center ${
+                        offerSavings.status === 'positive'
+                          ? 'bg-emerald-600 text-white'
+                          : offerSavings.status === 'more_expensive'
+                            ? 'bg-amber-600 text-white'
+                            : 'bg-white border border-gray-300 text-gray-800'
+                      }`}>
+                        {offerSavings.status === 'more_expensive'
+                          ? `SURCOÛT ANNUEL : ${offerSavings.annualFormatted}`
+                          : `ÉCONOMIE ANNUELLE : ${offerSavings.annualFormatted}`}
+                      </span>
+                    </div>
+                  )}
                 </div>
-              ))}
+                );
+              })}
             </div>
 
             {/* Disclaimer on OFSP rates */}

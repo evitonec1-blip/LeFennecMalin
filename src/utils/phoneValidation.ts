@@ -10,6 +10,7 @@ export interface PhonePrefixOption {
 export const PHONE_PREFIX_OPTIONS: PhonePrefixOption[] = [
   { dialCode: '+41', countryCode: 'CH', labelFr: 'Suisse (+41)', example: '79 123 45 67' },
   { dialCode: '+33', countryCode: 'FR', labelFr: 'France (+33)', example: '6 12 34 56 78' },
+  { dialCode: '+216', countryCode: 'TN', labelFr: 'Tunisie (+216)', example: '20 123 456' },
   { dialCode: '+32', countryCode: 'BE', labelFr: 'Belgique (+32)', example: '470 12 34 56' },
   { dialCode: '+49', countryCode: 'DE', labelFr: 'Allemagne (+49)', example: '151 23456789' },
   { dialCode: '+39', countryCode: 'IT', labelFr: 'Italie (+39)', example: '347 123 4567' },
@@ -19,11 +20,16 @@ export const PHONE_PREFIX_OPTIONS: PhonePrefixOption[] = [
   { dialCode: '+351', countryCode: 'PT', labelFr: 'Portugal (+351)', example: '912 345 678' },
   { dialCode: '+34', countryCode: 'ES', labelFr: 'Espagne (+34)', example: '612 34 56 78' },
   { dialCode: '+44', countryCode: 'GB', labelFr: 'Royaume-Uni (+44)', example: '7700 900123' },
+  { dialCode: '+212', countryCode: 'MA', labelFr: 'Maroc (+212)', example: '6 12 34 56 78' },
+  { dialCode: '+213', countryCode: 'DZ', labelFr: 'Algérie (+213)', example: '551 23 45 67' },
+  { dialCode: '+31', countryCode: 'NL', labelFr: 'Pays-Bas (+31)', example: '6 12345678' },
+  { dialCode: '+1', countryCode: 'US', labelFr: 'USA / Canada (+1)', example: '514 555 0199' },
 ];
 
 export const PHONE_COUNTRIES_FR: Record<string, string> = {
   CH: 'Suisse',
   FR: 'France',
+  TN: 'Tunisie',
   BE: 'Belgique',
   DE: 'Allemagne',
   IT: 'Italie',
@@ -33,6 +39,8 @@ export const PHONE_COUNTRIES_FR: Record<string, string> = {
   PT: 'Portugal',
   ES: 'Espagne',
   GB: 'Royaume-Uni',
+  MA: 'Maroc',
+  DZ: 'Algérie',
   NL: 'Pays-Bas',
   US: 'États-Unis',
   CA: 'Canada',

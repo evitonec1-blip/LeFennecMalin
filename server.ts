@@ -20,7 +20,16 @@ import {
   ADDRESS_DISCLAIMER_FR,
   StructuredAddress,
 } from "./src/utils/addressValidation.js";
-import { computeHealthSavings } from "./src/utils/savingsCalculator.js";
+import { computeHealthSavings, formatChf } from "./src/utils/savingsCalculator.js";
+import {
+  createSessionToken,
+  verifySessionToken,
+  requestSmsOtp,
+  verifySmsOtp,
+  getOtpVerificationStatus,
+  verifyPhoneVerifiedProof,
+  OTP_MESSAGES_FR,
+} from "./src/server/otpService.js";
 
 // Safe __dirname for both tsx (ESM) and esbuild (CJS bundle)
 const __dirname_resolved = typeof __dirname !== "undefined" 
@@ -78,11 +87,32 @@ app.use((err: any, req: any, res: any, next: any) => {
   next(err);
 });
 
-// Enable CORS for all routes (important for Vercel Serverless)
+// Enable CORS cleanly (supports credentials for signed session cookies + Vercel Serverless)
+const ALLOWED_CORS_ORIGINS = new Set([
+  "https://www.lefennecmalin.ch",
+  "https://lefennecmalin.ch",
+  "http://localhost:3000",
+  "https://localhost:3000",
+]);
+
+function isAllowedCorsOrigin(origin?: string): boolean {
+  if (!origin) return false;
+  if (ALLOWED_CORS_ORIGINS.has(origin)) return true;
+  if (process.env.APP_URL && origin === process.env.APP_URL.replace(/\/+$/, "")) return true;
+  return /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.(vercel\.app|run\.app|aistudio\.google\.com|googleusercontent\.com)$/i.test(origin);
+}
+
 app.use((req, res, next) => {
-  res.header("Access-Control-Allow-Origin", "*");
+  const origin = req.headers.origin;
+  if (origin && isAllowedCorsOrigin(origin)) {
+    res.header("Access-Control-Allow-Origin", origin);
+    res.header("Access-Control-Allow-Credentials", "true");
+    res.header("Vary", "Origin");
+  } else if (!origin) {
+    res.header("Access-Control-Allow-Origin", "*");
+  }
   res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization");
+  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Fennec-Session, X-Fennec-Otp-Proof");
   if (req.method === "OPTIONS") {
     return res.status(200).end();
   }
@@ -112,7 +142,8 @@ app.use((req, res, next) => {
 // Fix: encode the code + expiry into a signed HMAC token returned to the client,
 // then verify the signature server-side. No shared state needed.
 
-const VERIFICATION_SECRET = process.env.VERIFICATION_SECRET || "fennec-local-dev-secret-change-in-prod";
+const EPHEMERAL_VERIFICATION_SECRET = crypto.randomBytes(32).toString("hex");
+const VERIFICATION_SECRET = process.env.VERIFICATION_SECRET || EPHEMERAL_VERIFICATION_SECRET;
 
 function signVerificationToken(target: string, code: string, expiresAt: number, channel: "email" | "sms" = "email"): string {
   const payload = `${channel}|${target}|${code}|${expiresAt}`;
@@ -962,6 +993,216 @@ app.post("/api/verify-code", async (req, res) => {
   }
 });
 
+// ─── SMS OTP Verification API (Textbee + Signed Session Binding) ───────────
+const OTP_SESSION_COOKIE = "fennec_otp_session";
+
+function parseCookieHeader(cookieHeader?: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
+}
+
+function extractClientIp(req: express.Request): string {
+  const xff = req.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim()) {
+    return xff.split(",")[0].trim();
+  }
+  if (Array.isArray(xff) && xff[0]) {
+    return String(xff[0]).split(",")[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || "unknown";
+}
+
+function readCallerSessionToken(req: express.Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === "string" && authHeader.toLowerCase().startsWith("bearer ")) {
+    const token = authHeader.slice(7).trim();
+    if (token) return token;
+  }
+  const customHeader = req.headers["x-fennec-session"];
+  if (typeof customHeader === "string" && customHeader.trim()) {
+    return customHeader.trim();
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  if (cookies[OTP_SESSION_COOKIE]) {
+    return cookies[OTP_SESSION_COOKIE];
+  }
+  return null;
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, token: string) {
+  const isHttps =
+    req.secure ||
+    req.headers["x-forwarded-proto"] === "https" ||
+    process.env.NODE_ENV === "production";
+  const attrs = [
+    `${OTP_SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    `Max-Age=${30 * 24 * 60 * 60}`,
+    isHttps ? "SameSite=None; Secure" : "SameSite=Lax",
+  ];
+  res.setHeader("Set-Cookie", attrs.join("; "));
+}
+
+app.get("/api/otp/status", async (req, res) => {
+  try {
+    const existingToken = readCallerSessionToken(req);
+    const verifiedSession = verifySessionToken(existingToken);
+    let sessionToken = existingToken || "";
+    let userId = verifiedSession?.uid || "";
+
+    if (!verifiedSession) {
+      const issued = createSessionToken();
+      userId = issued.userId;
+      sessionToken = issued.token;
+      setSessionCookie(req, res, sessionToken);
+    }
+
+    const requestedPhone = typeof req.query.phone === "string" ? req.query.phone : undefined;
+    const requestedDial = typeof req.query.phoneDialCode === "string" ? req.query.phoneDialCode : undefined;
+    const proofHeader = typeof req.headers["x-fennec-otp-proof"] === "string" ? req.headers["x-fennec-otp-proof"] : null;
+
+    const status = await getOtpVerificationStatus({
+      userId,
+      phone: requestedPhone,
+      phoneDialCode: requestedDial,
+      proofToken: proofHeader,
+    });
+
+    return res.json({
+      success: true,
+      verified: status.verified,
+      phone: status.phone,
+      verifiedAt: status.verifiedAt,
+      requiresReverification: status.requiresReverification,
+      sessionToken,
+    });
+  } catch (error: any) {
+    console.error("[OtpStatusError]", error?.message || error);
+    return res.status(500).json({ success: false, error: "Impossible de récupérer l'état de vérification." });
+  }
+});
+
+app.post("/api/otp/send", async (req, res) => {
+  try {
+    const { phone, phoneDialCode, isResend } = req.body || {};
+    const existingToken = readCallerSessionToken(req);
+    const verifiedSession = verifySessionToken(existingToken);
+
+    let userId = verifiedSession?.uid || "";
+    let sessionToken = existingToken || "";
+    if (!verifiedSession) {
+      const issued = createSessionToken();
+      userId = issued.userId;
+      sessionToken = issued.token;
+      setSessionCookie(req, res, sessionToken);
+    }
+
+    const outcome = await requestSmsOtp({
+      userId,
+      phone: String(phone || ""),
+      phoneDialCode: phoneDialCode ? String(phoneDialCode) : undefined,
+      clientIp: extractClientIp(req),
+      isResend: Boolean(isResend),
+    });
+
+    if (!outcome.ok) {
+      return res.status(outcome.statusCode).json({
+        success: false,
+        code: outcome.code,
+        error: outcome.error,
+        retryAfterSeconds: outcome.retryAfterSeconds,
+        retryable: outcome.retryable,
+        sessionToken,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: outcome.message,
+      phone: outcome.phone,
+      expiresAt: outcome.expiresAt,
+      expiresInSeconds: outcome.expiresInSeconds,
+      resendAvailableAt: outcome.resendAvailableAt,
+      cooldownSeconds: outcome.cooldownSeconds,
+      challengeToken: outcome.challengeToken,
+      sessionToken,
+    });
+  } catch (error: any) {
+    console.error("[OtpSendError]", error?.message || error);
+    return res.status(500).json({
+      success: false,
+      error: "Une erreur est survenue lors de l'envoi du code SMS. Veuillez réessayer.",
+      retryable: true,
+    });
+  }
+});
+
+app.post("/api/otp/verify", async (req, res) => {
+  try {
+    const { phone, phoneDialCode, code, challengeToken } = req.body || {};
+    const existingToken = readCallerSessionToken(req);
+    const verifiedSession = verifySessionToken(existingToken);
+
+    if (!verifiedSession) {
+      return res.status(401).json({
+        success: false,
+        verified: false,
+        code: "UNAUTHORIZED_SESSION",
+        error: OTP_MESSAGES_FR.UNAUTHORIZED,
+      });
+    }
+
+    const outcome = await verifySmsOtp({
+      userId: verifiedSession.uid,
+      phone: String(phone || ""),
+      phoneDialCode: phoneDialCode ? String(phoneDialCode) : undefined,
+      code: String(code || ""),
+      clientIp: extractClientIp(req),
+      challengeToken: challengeToken ? String(challengeToken) : undefined,
+    });
+
+    if (!outcome.ok || !outcome.verified) {
+      return res.status(outcome.statusCode).json({
+        success: false,
+        verified: false,
+        code: outcome.code,
+        error: outcome.error,
+        attemptsRemaining: outcome.attemptsRemaining,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      verified: true,
+      phone: outcome.phone,
+      message: outcome.message,
+      verificationProofToken: outcome.verificationProofToken,
+    });
+  } catch (error: any) {
+    console.error("[OtpVerifyError]", error?.message || error);
+    return res.status(500).json({
+      success: false,
+      verified: false,
+      error: "Erreur lors de la vérification du code SMS.",
+    });
+  }
+});
+
 // API endpoint for form lead submission (Strictly ONE admin email per completed lead)
 app.post("/api/submit-lead", async (req, res) => {
   const trackedKeys: string[] = [];
@@ -1100,7 +1341,21 @@ app.post("/api/submit-lead", async (req, res) => {
     const langCode = String(details?.language || "fr").toLowerCase();
     const langLabel = langMap[langCode] || "Français";
 
-    const phoneDisplayFull = `${phoneCheck.international} (${phoneCheck.e164}) — ${phoneCheck.countryNameFr}`;
+    const callerSession = verifySessionToken(readCallerSessionToken(req));
+    const otpProofToken = typeof (req.body?.otpProofToken) === "string" ? req.body.otpProofToken : null;
+    const proofCheck = otpProofToken
+      ? verifyPhoneVerifiedProof(otpProofToken, callerSession?.uid, phoneCheck.e164)
+      : null;
+    let isPhoneSmsVerified = Boolean(proofCheck);
+    if (!isPhoneSmsVerified && callerSession) {
+      const otpStatus = await getOtpVerificationStatus({
+        userId: callerSession.uid,
+        phone: phoneCheck.e164,
+      });
+      isPhoneSmsVerified = otpStatus.verified && otpStatus.phone === phoneCheck.e164;
+    }
+
+    const phoneDisplayFull = `${phoneCheck.international} (${phoneCheck.e164}) — ${phoneCheck.countryNameFr}${isPhoneSmsVerified ? " [Vérifié par SMS OTP]" : ""}`;
     const addressDisplayFull = formatAddressFr(addrCheck.normalized);
     const addressCountryFr = getCountryNameFr(addrCheck.normalized.country);
     const addressVerificationNote = addrCheck.normalized.verified
@@ -1374,22 +1629,41 @@ app.post("/api/submit-lead", async (req, res) => {
         ["Priorité de comparaison", prioMap[filters?.comparisonPriority] || "Non renseignée"]
       ];
 
+      const isMoreExpensive = savingsResult.status === "more_expensive";
       const selectedOfferRows: Array<[string, string, boolean?]> = [
         [caisse ? "Caisse sélectionnée par le client" : "Meilleure offre calculée (#1)", effectiveCaisse?.name || "Simulation comparative générale", true],
         ["Modèle de l'offre", offerModelFr],
-        ["Prime nette mensuelle (après redistribution)", computedPrem ? `CHF ${computedPrem.toFixed(2)} / mois` : "Non sélectionnée", true],
-        ["Prime brute OFSP", rawGrossPrem ? `CHF ${rawGrossPrem.toFixed(2)} / mois` : "Non disponible"],
+        ["Prime actuelle déclarée", isNewArrival ? "Non applicable (nouvelle affiliation)" : (currentPrem ? `${formatChf(currentPrem)} / mois` : "Non renseignée")],
+        ["Nouvelle prime mensuelle (après redistribution)", computedPrem ? `${formatChf(computedPrem)} / mois` : "Non sélectionnée", true],
+        ["Prime brute OFSP", rawGrossPrem ? `${formatChf(rawGrossPrem)} / mois` : "Non disponible"],
         ["Note satisfaction client", effectiveCaisse?.rating ? `${effectiveCaisse.rating} / 6` : "Non disponible"],
-        ["Économie mensuelle estimée", monthlySavingsStr, savingsResult.status === "positive"],
-        ["Économie annuelle estimée", annualSavingsStr, savingsResult.status === "positive"]
+        [isMoreExpensive ? "Surcoût mensuel vs prime actuelle" : "Économie mensuelle estimée", monthlySavingsStr, savingsResult.status === "positive"],
+        [isMoreExpensive ? "Surcoût annuel vs prime actuelle" : "ÉCONOMIE ANNUELLE ESTIMÉE", annualSavingsStr, savingsResult.status === "positive"]
       ];
 
       const topHealthOffersRows: Array<[string, string, boolean?]> = Array.isArray(details?.topOffers)
-        ? details.topOffers.map((o: any, idx: number) => [
-            `Offre #${idx + 1}`,
-            `${o.name} (${o.realModelName || modelNamesMap[o.modelType] || "LAMal"}) — CHF ${Number(o.computedPremium || 0).toFixed(2)} / mois net (OFSP : CHF ${Number(o.rawPremium || 0).toFixed(2)})`,
-            idx === 0
-          ])
+        ? details.topOffers.map((o: any, idx: number) => {
+            const oPrem = Number(o.computedPremium || 0);
+            const oSavings = computeHealthSavings({
+              hasCurrentInsurer,
+              userProvidedCurrentPremium: details?.userHasEditedCurrentPremium === false ? false : Boolean(currentPrem),
+              currentPremium: currentPrem,
+              proposedPremium: oPrem > 0 ? oPrem : null,
+            });
+            const savingsSuffix =
+              oSavings.status === "positive"
+                ? ` | Économie : ${oSavings.monthlyFormatted}/mois (${oSavings.annualFormatted}/an)`
+                : oSavings.status === "more_expensive"
+                  ? ` | Surcoût : ${oSavings.monthlyFormatted}/mois (${oSavings.annualFormatted}/an)`
+                  : oSavings.status === "zero"
+                    ? " | Économie : 0 CHF/an"
+                    : "";
+            return [
+              `Offre #${idx + 1}`,
+              `${o.name} (${o.realModelName || modelNamesMap[o.modelType] || "LAMal"}) — CHF ${oPrem.toFixed(2)} / mois net (OFSP : CHF ${Number(o.rawPremium || 0).toFixed(2)})${savingsSuffix}`,
+              idx === 0
+            ];
+          })
         : [];
 
       subject = sanitizeHeader(`${isPlanSelected ? "🎯 [OFFRE CHOISIE]" : "✅ [NOUVEAU LEAD]"} Assurance Maladie (LAMal)${caisse?.name ? ` (${caisse.name})` : ""} — ${lead.firstName} ${lead.lastName} (${ageLabel} | ${phoneCheck.international})`);
@@ -1495,8 +1769,8 @@ Le Fennec Malin 🇨🇭 | Rapport Complet Automatique
                 ${computedPrem ? `CHF ${computedPrem.toFixed(2)}` : "À calculer"}<span style="font-size: 14px; font-weight: normal; color: #ECE1D4;"> / mois (net)</span>
               </div>
               ${rawGrossPrem ? `<div style="font-size: 12px; color: #ECE1D4;">Prime brute OFSP : CHF ${rawGrossPrem.toFixed(2)} / mois</div>` : ""}
-              <div style="background-color: rgba(255, 255, 255, 0.08); border: 1px solid ${savingsResult.status === "positive" ? "#D36D53" : "rgba(236,225,212,0.3)"}; border-radius: 8px; padding: 10px; margin-top: 12px; font-size: 13px; color: #FFF;">
-                💰 <strong>Économie :</strong> ${escapeHtml(monthlySavingsStr)} ${savingsResult.status === "positive" || savingsResult.status === "more_expensive" ? `(${escapeHtml(annualSavingsStr)})` : ""}
+              <div style="background-color: rgba(255, 255, 255, 0.08); border: 1px solid ${savingsResult.status === "positive" ? "#D36D53" : savingsResult.status === "more_expensive" ? "#F59E0B" : "rgba(236,225,212,0.3)"}; border-radius: 8px; padding: 10px; margin-top: 12px; font-size: 13px; color: #FFF;">
+                ${savingsResult.status === "more_expensive" ? "⚠️ <strong>Surcoût vs prime actuelle :</strong>" : "💰 <strong>Économie :</strong>"} ${escapeHtml(monthlySavingsStr)}${savingsResult.status === "positive" || savingsResult.status === "more_expensive" ? ` (${escapeHtml(annualSavingsStr)})` : ""}
               </div>
             </div>
           </div>
@@ -2512,6 +2786,10 @@ app.get("/api/debug-config", (req, res) => {
     normalizeGmailBase(process.env.SMTP_USER) === normalizeGmailBase(adminRecipient)
   );
   
+  const textbeeConfigured = typeof process.env.TEXTBEE_API_KEY === "string" && process.env.TEXTBEE_API_KEY.trim().length > 0;
+  const textbeeDeviceConfigured = typeof process.env.TEXTBEE_DEVICE_ID === "string" && process.env.TEXTBEE_DEVICE_ID.trim().length > 0;
+  const supabaseConfigured = Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY);
+  
   res.json({
     success: true,
     env: {
@@ -2521,6 +2799,9 @@ app.get("/api/debug-config", (req, res) => {
       EMAIL_SMTP_CONFIGURED: smtpConfigured,
       SMTP_USER_MATCHES_ADMIN: smtpUserMatchesAdmin,
       LEAD_RECIPIENT_EMAIL: adminRecipient,
+      TEXTBEE_CONFIGURED: textbeeConfigured,
+      TEXTBEE_DEVICE_CONFIGURED: textbeeDeviceConfigured,
+      SUPABASE_CONFIGURED: supabaseConfigured,
       NODE_ENV: process.env.NODE_ENV || "not-set",
       VERCEL: !!process.env.VERCEL
     }

@@ -12,8 +12,14 @@ export interface HealthSavingsResult {
   proposedPremium: number | null;
   monthlySavings: number | null;
   annualSavings: number | null;
+  monthlyExtraCost: number | null;
+  annualExtraCost: number | null;
   monthlyDifference: number | null; // currentPremium - proposedPremium
   annualDifference: number | null;  // monthlyDifference * 12
+  currentFormatted: string;
+  proposedFormatted: string;
+  monthlyFormatted: string;
+  annualFormatted: string;
   monthlyDisplayFr: string;
   annualDisplayFr: string;
   summaryBannerTitleFr: string;
@@ -25,10 +31,29 @@ function round2(n: number): number {
 }
 
 /**
+ * Formats a CHF amount in clean French-Swiss style (e.g. "1 560 CHF", "320.40 CHF").
+ * Whole amounts omit ".00" for crisp readability while fractional amounts preserve 2 decimals.
+ */
+export function formatChf(amount: number): string {
+  const rounded = round2(amount);
+  const absVal = Math.abs(rounded);
+  const isWhole = Math.abs(absVal - Math.round(absVal)) < 0.005;
+  const raw = isWhole ? String(Math.round(absVal)) : absVal.toFixed(2);
+  const [intPart, decPart] = raw.split('.');
+  const withSpaces = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  const sign = rounded < 0 ? '-' : '';
+  return decPart !== undefined ? `${sign}${withSpaces}.${decPart} CHF` : `${sign}${withSpaces} CHF`;
+}
+
+/**
  * Single authoritative source for health insurance savings calculations.
+ * Formula:
+ *   Économie mensuelle = Prime mensuelle actuelle - Nouvelle prime mensuelle proposée
+ *   Économie annuelle  = Économie mensuelle × 12
+ *
  * - Never invents premiums or savings when data is missing.
- * - Never displays negative savings as positive when the proposed offer costs more.
- * - Always keeps annual = round2(monthly * 12).
+ * - Never displays negative savings as positive when the proposed offer costs more (displays surcoût instead).
+ * - Never compares against another offer instead of the prospect's declared current monthly premium.
  */
 export function computeHealthSavings(params: {
   hasCurrentInsurer?: boolean;
@@ -48,6 +73,8 @@ export function computeHealthSavings(params: {
       ? round2(proposedPremium)
       : null;
 
+  const proposedFormatted = validProposed !== null ? formatChf(validProposed) : '—';
+
   if (hasCurrentInsurer === false) {
     return {
       status: 'not_applicable',
@@ -56,8 +83,14 @@ export function computeHealthSavings(params: {
       proposedPremium: validProposed,
       monthlySavings: null,
       annualSavings: null,
+      monthlyExtraCost: null,
+      annualExtraCost: null,
       monthlyDifference: null,
       annualDifference: null,
+      currentFormatted: '—',
+      proposedFormatted,
+      monthlyFormatted: '—',
+      annualFormatted: '—',
       monthlyDisplayFr: 'Non applicable (nouvelle affiliation en Suisse)',
       annualDisplayFr: 'Non applicable (nouvelle affiliation en Suisse)',
       summaryBannerTitleFr: 'Comparatif des primes officielles 2027',
@@ -71,11 +104,12 @@ export function computeHealthSavings(params: {
       ? round2(currentPremium)
       : null;
 
-  // Require an explicit, valid current premium and a valid proposed offer
+  const currentFormatted = validCurrent !== null ? formatChf(validCurrent) : '—';
+
+  // Require an explicit, valid current monthly premium and a valid proposed monthly offer
   const hasExplicitCurrent =
-    hasCurrentInsurer === true &&
     validCurrent !== null &&
-    (userProvidedCurrentPremium !== false);
+    userProvidedCurrentPremium !== false;
 
   if (!hasExplicitCurrent || validProposed === null) {
     return {
@@ -85,13 +119,19 @@ export function computeHealthSavings(params: {
       proposedPremium: validProposed,
       monthlySavings: null,
       annualSavings: null,
+      monthlyExtraCost: null,
+      annualExtraCost: null,
       monthlyDifference: null,
       annualDifference: null,
+      currentFormatted,
+      proposedFormatted,
+      monthlyFormatted: '—',
+      annualFormatted: '—',
       monthlyDisplayFr: 'Non calculable (informations insuffisantes)',
       annualDisplayFr: 'Non calculable (informations insuffisantes)',
       summaryBannerTitleFr: 'Économie : Non calculable',
       summaryBannerDescFr:
-        'Saisissez votre prime mensuelle actuelle exacte pour calculer la différence réelle sur votre budget.',
+        'Saisissez votre prime mensuelle actuelle exacte pour calculer vos économies mensuelles et annuelles.',
     };
   }
 
@@ -99,6 +139,8 @@ export function computeHealthSavings(params: {
   const annualDiff = round2(monthlyDiff * 12);
 
   if (monthlyDiff > 0) {
+    const mFmt = formatChf(monthlyDiff);
+    const aFmt = formatChf(annualDiff);
     return {
       status: 'positive',
       comparable: true,
@@ -106,12 +148,18 @@ export function computeHealthSavings(params: {
       proposedPremium: validProposed,
       monthlySavings: monthlyDiff,
       annualSavings: annualDiff,
+      monthlyExtraCost: 0,
+      annualExtraCost: 0,
       monthlyDifference: monthlyDiff,
       annualDifference: annualDiff,
-      monthlyDisplayFr: `CHF ${monthlyDiff.toFixed(2)} / mois`,
-      annualDisplayFr: `CHF ${annualDiff.toFixed(2)} / an`,
-      summaryBannerTitleFr: `Économie estimée : CHF ${monthlyDiff.toFixed(2)} / mois (CHF ${annualDiff.toFixed(2)} / an)`,
-      summaryBannerDescFr: `Calculée sur la différence réelle entre votre prime actuelle (CHF ${validCurrent.toFixed(2)}) et l'offre la moins chère (CHF ${validProposed.toFixed(2)}).`,
+      currentFormatted,
+      proposedFormatted,
+      monthlyFormatted: mFmt,
+      annualFormatted: aFmt,
+      monthlyDisplayFr: `${mFmt} / mois`,
+      annualDisplayFr: `${aFmt} / an`,
+      summaryBannerTitleFr: `ÉCONOMIE ANNUELLE : ${aFmt}`,
+      summaryBannerDescFr: `Prime actuelle : ${currentFormatted}/mois → Meilleure offre : ${proposedFormatted}/mois • Économie mensuelle : ${mFmt}`,
     };
   }
 
@@ -123,17 +171,25 @@ export function computeHealthSavings(params: {
       proposedPremium: validProposed,
       monthlySavings: 0,
       annualSavings: 0,
+      monthlyExtraCost: 0,
+      annualExtraCost: 0,
       monthlyDifference: 0,
       annualDifference: 0,
-      monthlyDisplayFr: 'CHF 0.00 / mois (tarif identique)',
-      annualDisplayFr: 'CHF 0.00 / an (tarif identique)',
-      summaryBannerTitleFr: 'Aucune économie (CHF 0.00 / an)',
-      summaryBannerDescFr: `Votre prime actuelle (CHF ${validCurrent.toFixed(2)} / mois) correspond exactement à cette offre.`,
+      currentFormatted,
+      proposedFormatted,
+      monthlyFormatted: '0 CHF',
+      annualFormatted: '0 CHF',
+      monthlyDisplayFr: '0 CHF / mois (tarif identique)',
+      annualDisplayFr: '0 CHF / an (tarif identique)',
+      summaryBannerTitleFr: 'ÉCONOMIE ANNUELLE : 0 CHF',
+      summaryBannerDescFr: `Prime actuelle (${currentFormatted}/mois) identique à l'offre proposée (${proposedFormatted}/mois).`,
     };
   }
 
   const excessMonthly = round2(Math.abs(monthlyDiff));
   const excessAnnual = round2(excessMonthly * 12);
+  const excessMFmt = formatChf(excessMonthly);
+  const excessAFmt = formatChf(excessAnnual);
 
   return {
     status: 'more_expensive',
@@ -142,11 +198,17 @@ export function computeHealthSavings(params: {
     proposedPremium: validProposed,
     monthlySavings: 0,
     annualSavings: 0,
+    monthlyExtraCost: excessMonthly,
+    annualExtraCost: excessAnnual,
     monthlyDifference: monthlyDiff,
     annualDifference: annualDiff,
-    monthlyDisplayFr: `Aucune économie (offre plus chère de CHF ${excessMonthly.toFixed(2)} / mois)`,
-    annualDisplayFr: `Aucune économie (+CHF ${excessAnnual.toFixed(2)} / an par rapport à la prime actuelle)`,
-    summaryBannerTitleFr: 'Aucune économie sur cette base tarifaire',
-    summaryBannerDescFr: `Cette offre est plus chère de CHF ${excessMonthly.toFixed(2)} / mois (+CHF ${excessAnnual.toFixed(2)} / an) que votre prime actuelle (CHF ${validCurrent.toFixed(2)}).`,
+    currentFormatted,
+    proposedFormatted,
+    monthlyFormatted: `+${excessMFmt}`,
+    annualFormatted: `+${excessAFmt}`,
+    monthlyDisplayFr: `Surcoût mensuel : +${excessMFmt} / mois`,
+    annualDisplayFr: `Surcoût annuel : +${excessAFmt} / an`,
+    summaryBannerTitleFr: `Surcoût annuel : +${excessAFmt} / an`,
+    summaryBannerDescFr: `Prime actuelle : ${currentFormatted}/mois → Meilleure offre : ${proposedFormatted}/mois • Surcoût mensuel : +${excessMFmt}/mois (aucune économie).`,
   };
 }

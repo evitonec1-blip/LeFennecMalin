@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { CAISSES_MALADIE, SWISS_CANTONS, FRANCHISES, calculateHealthPremium, calculateSavings } from '../data';
+import { CAISSES_MALADIE, SWISS_CANTONS, FRANCHISES, calculateHealthPremium } from '../data';
 import { HealthFilterState, CaisseMaladie } from '../types';
 import { resolveZipCode } from '../utils/swissZipCodes';
 import { useLanguage } from '../i18n/LanguageContext';
@@ -51,10 +51,19 @@ import { motion, AnimatePresence } from 'motion/react';
 import gsap from 'gsap';
 import CompanyLogo from './CompanyLogo';
 import StructuredContactFields from './StructuredContactFields';
+import SmsOtpCodeStep from './SmsOtpCodeStep';
 import { validateInternationalPhone } from '../utils/phoneValidation';
 import { StructuredAddress, validateAddressStructure, verifyRealAddressOnServer } from '../utils/addressValidation';
-import { computeHealthSavings } from '../utils/savingsCalculator';
-import { dispatchVerificationCode, verifyVerificationCode } from '../utils/verificationService';
+import { computeHealthSavings, formatChf } from '../utils/savingsCalculator';
+import {
+  sendSmsOtp,
+  verifySmsOtp,
+  getOtpStatus,
+  buildOtpAuthHeaders,
+  getStoredOtpProofToken,
+  clearStoredOtpProofToken,
+  OTP_UI_MESSAGES,
+} from '../utils/verificationService';
 
 // Client-side cache for Vercel static deployment lookup fallback
 let cachedClientDb: Record<string, { premium: number; modelName: string }> | null = null;
@@ -1826,16 +1835,27 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
   const [analysisStage, setAnalysisStage] = useState<number>(0);
   const [showFiltersInline, setShowFiltersInline] = useState<boolean>(false);
 
-  // SMS & Email verification states
+  // SMS OTP verification states
   const [verificationStep, setVerificationStep] = useState<'details' | 'code'>('details');
   const [verificationCodeInput, setVerificationCodeInput] = useState<string>('');
   const [verificationError, setVerificationError] = useState<string | null>(null);
   const [isSendingCode, setIsSendingCode] = useState<boolean>(false);
-  const [verificationToken, setVerificationToken] = useState<string | null>(null);
-  const [codeSentByEmail, setCodeSentByEmail] = useState<boolean>(false);
-  const [fallbackDevCode, setFallbackDevCode] = useState<string | null>(null);
+  const [otpChallengeToken, setOtpChallengeToken] = useState<string | null>(null);
+  const [otpExpiresAt, setOtpExpiresAt] = useState<number | null>(null);
+  const [otpResendAvailableAt, setOtpResendAvailableAt] = useState<number | null>(null);
+  const [otpStatusMessage, setOtpStatusMessage] = useState<string | null>(null);
+  const [otpAttemptsRemaining, setOtpAttemptsRemaining] = useState<number | null>(null);
+  const [verifiedPhoneE164, setVerifiedPhoneE164] = useState<string | null>(null);
   const [consentAccepted, setConsentAccepted] = useState<boolean>(false);
   const [modalConsentAccepted, setModalConsentAccepted] = useState<boolean>(false);
+  const [modalVerificationStep, setModalVerificationStep] = useState<'details' | 'code'>('details');
+  const [modalOtpCodeInput, setModalOtpCodeInput] = useState<string>('');
+  const [modalOtpChallengeToken, setModalOtpChallengeToken] = useState<string | null>(null);
+  const [modalOtpExpiresAt, setModalOtpExpiresAt] = useState<number | null>(null);
+  const [modalOtpResendAvailableAt, setModalOtpResendAvailableAt] = useState<number | null>(null);
+  const [modalOtpStatusMessage, setModalOtpStatusMessage] = useState<string | null>(null);
+  const [modalOtpAttemptsRemaining, setModalOtpAttemptsRemaining] = useState<number | null>(null);
+  const [modalIsSendingCode, setModalIsSendingCode] = useState<boolean>(false);
 
   useEffect(() => {
     let intervalId: NodeJS.Timeout;
@@ -1861,7 +1881,12 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
   }, [isAnalyzing]);
 
   // Modal & structured contact form state
-  const [selectedCaisse, setSelectedCaisse] = useState<CaisseMaladie | null>(null);
+  const [selectedCaisse, setSelectedCaisse] = useState<(CaisseMaladie & {
+    computedPremium?: number;
+    rawPremium?: number;
+    realModelName?: string;
+    modelType?: string;
+  }) | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [formData, setFormData] = useState({
     firstName: '',
@@ -1887,6 +1912,27 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
       : `health-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
   );
   const hasSubmittedLeadRef = useRef<boolean>(false);
+
+  // Restore verified phone session status on mount without re-prompting
+  useEffect(() => {
+    let active = true;
+    getOtpStatus()
+      .then(({ ok, data }) => {
+        if (!active || !ok || !data?.verified || !data.phone) return;
+        setIsEmailVerified(true);
+        setVerifiedPhoneE164(data.phone);
+        setFormData((prev) => ({
+          ...prev,
+          phone: prev.phone || data.phone || '',
+        }));
+      })
+      .catch(() => {
+        // Ignore network check failures on mount
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Sync postal code & city from Step 1 Swiss NPA lookup without inventing street/houseNumber
   useEffect(() => {
@@ -2002,25 +2048,47 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     return rawOffers;
   }, [filters, realPremiums]);
 
-  // Best/Cheapest caisse for visual highlights
+  // Best/Cheapest caisse for visual highlights (independent of current sort order)
   const bestValueCaisse = useMemo(() => {
     const validResults = calculatedResults.filter(r => r.computedPremium > 0);
     if (validResults.length === 0) return null;
-    return validResults[0];
+    return validResults.reduce(
+      (min, curr) => (curr.computedPremium < min.computedPremium ? curr : min),
+      validResults[0]
+    );
   }, [calculatedResults]);
+
+  const effectiveCurrentPremiumVal = useMemo(() => {
+    if (filters.hasCurrentInsurer === false) return null;
+    const raw =
+      filters.currentPremium && filters.currentPremium > 0
+        ? filters.currentPremium
+        : currentPremiumInput > 0
+        ? currentPremiumInput
+        : 0;
+    return raw > 0 ? raw : null;
+  }, [filters.hasCurrentInsurer, filters.currentPremium, currentPremiumInput]);
 
   // Single authoritative savings computation (never invents missing figures or flips negative differences)
   const savingsSummary = useMemo(() => {
-    const validResults = calculatedResults.filter((r) => r.computedPremium > 0);
-    const cheapestPremium = validResults.length > 0 ? validResults[0].computedPremium : null;
-    const currentVal = filters.hasCurrentInsurer === true && currentPremiumInput > 0 ? currentPremiumInput : null;
+    const cheapestPremium = bestValueCaisse ? bestValueCaisse.computedPremium : null;
     return computeHealthSavings({
       hasCurrentInsurer: filters.hasCurrentInsurer,
       userProvidedCurrentPremium: userHasEditedCurrentPremium,
-      currentPremium: currentVal,
+      currentPremium: effectiveCurrentPremiumVal,
       proposedPremium: cheapestPremium,
     });
-  }, [calculatedResults, currentPremiumInput, filters.hasCurrentInsurer, userHasEditedCurrentPremium]);
+  }, [bestValueCaisse, effectiveCurrentPremiumVal, filters.hasCurrentInsurer, userHasEditedCurrentPremium]);
+
+  const selectedCaisseSavings = useMemo(() => {
+    if (!selectedCaisse) return null;
+    return computeHealthSavings({
+      hasCurrentInsurer: filters.hasCurrentInsurer,
+      userProvidedCurrentPremium: userHasEditedCurrentPremium,
+      currentPremium: effectiveCurrentPremiumVal,
+      proposedPremium: selectedCaisse.computedPremium,
+    });
+  }, [selectedCaisse, effectiveCurrentPremiumVal, filters.hasCurrentInsurer, userHasEditedCurrentPremium]);
 
   const estimatedSavings = savingsSummary.annualSavings ?? 0;
 
@@ -2071,6 +2139,10 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     setSelectedCaisse(caisse);
     setFormError(null);
     setModalConsentAccepted(consentAccepted);
+    setModalVerificationStep('details');
+    setModalOtpCodeInput('');
+    setModalOtpAttemptsRemaining(null);
+    setModalOtpStatusMessage(null);
     setFormSubmitted(hasSubmittedLeadRef.current);
     teleportToTop();
   };
@@ -2078,6 +2150,9 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
   const handleCloseForm = () => {
     setSelectedCaisse(null);
     setFormError(null);
+    setModalVerificationStep('details');
+    setModalOtpCodeInput('');
+    setModalOtpAttemptsRemaining(null);
     setModalConsentAccepted(false);
   };
 
@@ -2126,6 +2201,7 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     return {
       type,
       submissionId: submissionIdRef.current,
+      otpProofToken: getStoredOtpProofToken() || undefined,
       lead: {
         ...formData,
         phone: phoneValidation.e164 || formData.phone,
@@ -2184,6 +2260,42 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
     };
   };
 
+  const isPhoneAlreadyVerified = (phoneVal: string, dialVal: string): boolean => {
+    const check = validateInternationalPhone(phoneVal, dialVal);
+    return Boolean(
+      isEmailVerified &&
+      verifiedPhoneE164 &&
+      check.valid &&
+      check.e164 &&
+      check.e164 === verifiedPhoneE164
+    );
+  };
+
+  const submitHealthOfferLead = async (verifiedAddress: StructuredAddress) => {
+    const res = await fetch('/api/submit-lead/', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...buildOtpAuthHeaders(),
+      },
+      body: JSON.stringify(
+        buildHealthLeadPayload('health_plan_selected', {
+          caisse: selectedCaisse,
+          normalizedAddress: verifiedAddress,
+        })
+      ),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setFormError(data.error || "Impossible d'envoyer votre demande. Vérifiez vos coordonnées.");
+      return false;
+    }
+    hasSubmittedLeadRef.current = true;
+    setFormSubmitted(true);
+    return true;
+  };
+
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData.firstName.trim() || !formData.lastName.trim() || !formData.email.trim()) {
@@ -2231,29 +2343,72 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
         }
       }
 
-      const res = await fetch('/api/submit-lead/', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(
-          buildHealthLeadPayload('health_plan_selected', {
-            caisse: selectedCaisse,
-            normalizedAddress: verifiedAddress,
-          })
-        ),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setFormError(data.error || "Impossible d'envoyer votre demande. Vérifiez vos coordonnées.");
+      // If phone changed or not yet verified via SMS OTP, verify new phone before submitting
+      if (!isPhoneAlreadyVerified(phoneCheck.e164, phoneDialCode)) {
+        setModalIsSendingCode(true);
+        const { ok, data } = await sendSmsOtp({
+          phone: phoneCheck.e164,
+          phoneDialCode,
+        });
+        setModalIsSendingCode(false);
         setIsSubmittingModal(false);
+
+        if (!ok || !data.success) {
+          setFormError(data.error || "Impossible d'envoyer le code SMS de vérification.");
+          return;
+        }
+        setModalOtpChallengeToken(data.challengeToken || null);
+        setModalOtpExpiresAt(data.expiresAt || Date.now() + 5 * 60 * 1000);
+        setModalOtpResendAvailableAt(data.resendAvailableAt || Date.now() + 60 * 1000);
+        setModalOtpStatusMessage(data.message || OTP_UI_MESSAGES.SENT);
+        setModalOtpAttemptsRemaining(null);
+        setModalOtpCodeInput('');
+        setModalVerificationStep('code');
         return;
       }
-      hasSubmittedLeadRef.current = true;
-      setFormSubmitted(true);
+
+      await submitHealthOfferLead(verifiedAddress);
     } catch (err) {
       console.error("[SubmitError]", err);
       setFormError("Erreur réseau lors de l'envoi de votre demande. Veuillez réessayer.");
+    } finally {
+      setIsSubmittingModal(false);
+    }
+  };
+
+  const handleModalVerifySmsOtp = async () => {
+    const cleanCode = modalOtpCodeInput.replace(/\D/g, '');
+    if (cleanCode.length !== 6) {
+      setFormError(OTP_UI_MESSAGES.INCORRECT);
+      return;
+    }
+    setFormError(null);
+    setModalIsSendingCode(true);
+    try {
+      const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
+      const targetPhone = phoneCheck.e164 || formData.phone;
+      const { ok, data } = await verifySmsOtp({
+        phone: targetPhone,
+        phoneDialCode,
+        code: cleanCode,
+        challengeToken: modalOtpChallengeToken,
+      });
+      if (!ok || !data.verified) {
+        setFormError(data.error || OTP_UI_MESSAGES.INCORRECT);
+        setModalOtpAttemptsRemaining(typeof data.attemptsRemaining === 'number' ? data.attemptsRemaining : null);
+        setModalIsSendingCode(false);
+        return;
+      }
+
+      setVerifiedPhoneE164(data.phone || targetPhone);
+      setIsEmailVerified(true);
+      setModalOtpStatusMessage(data.message || OTP_UI_MESSAGES.VERIFIED);
+      setModalIsSendingCode(false);
+      setIsSubmittingModal(true);
+      await submitHealthOfferLead(address);
+    } catch {
+      setModalIsSendingCode(false);
+      setFormError("Erreur réseau lors de la vérification du code SMS.");
     } finally {
       setIsSubmittingModal(false);
     }
@@ -3637,9 +3792,16 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                 <StructuredContactFields
                                   phone={formData.phone}
                                   phoneDialCode={phoneDialCode}
+                                  verifiedPhoneE164={verifiedPhoneE164}
                                   onPhoneChange={(val, dial) => {
                                     setFormData((p) => ({ ...p, phone: val }));
                                     setPhoneDialCode(dial);
+                                    const check = validateInternationalPhone(val, dial);
+                                    if (verifiedPhoneE164 && check.valid && check.e164 && check.e164 !== verifiedPhoneE164) {
+                                      setVerifiedPhoneE164(null);
+                                      setIsEmailVerified(false);
+                                      clearStoredOtpProofToken();
+                                    }
                                   }}
                                   address={address}
                                   onAddressChange={setAddress}
@@ -3710,29 +3872,28 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                         }
                                       }
 
-                                      const { ok, data } = await dispatchVerificationCode({
-                                        channel: 'email',
-                                        email: formData.email,
-                                        firstName: formData.firstName,
-                                        lastName: formData.lastName,
+                                      // Preserve already-verified phone session without re-prompting
+                                      if (isPhoneAlreadyVerified(phoneCheck.e164, phoneDialCode)) {
+                                        setIsSendingCode(false);
+                                        setIsAnalyzing(true);
+                                        return;
+                                      }
+
+                                      const { ok, data } = await sendSmsOtp({
                                         phone: phoneCheck.e164,
+                                        phoneDialCode,
                                       });
                                       if (!ok || !data.success) {
                                         setVerificationError(data.error || ui.errSendingCode);
                                         setIsSendingCode(false);
                                         return;
                                       }
-                                      if (data.verificationToken) setVerificationToken(data.verificationToken);
-
-                                      const isDelivered = !!data.emailSent;
-                                      setCodeSentByEmail(isDelivered);
-                                      const fallback = data.fallbackCode || data.devCodeNotice || null;
-                                      setFallbackDevCode(fallback);
-                                      if (!isDelivered && fallback) {
-                                        setVerificationCodeInput(fallback);
-                                      } else {
-                                        setVerificationCodeInput('');
-                                      }
+                                      setOtpChallengeToken(data.challengeToken || null);
+                                      setOtpExpiresAt(data.expiresAt || Date.now() + 5 * 60 * 1000);
+                                      setOtpResendAvailableAt(data.resendAvailableAt || Date.now() + 60 * 1000);
+                                      setOtpStatusMessage(data.message || OTP_UI_MESSAGES.SENT);
+                                      setOtpAttemptsRemaining(null);
+                                      setVerificationCodeInput('');
 
                                       setIsSendingCode(false);
                                       setVerificationStep('code');
@@ -3748,151 +3909,95 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                                       <svg className="animate-spin h-4 w-4 text-white" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
                                       <span>{ui.sendingCodeBtn}</span>
                                     </>
+                                  ) : isPhoneAlreadyVerified(formData.phone, phoneDialCode) ? (
+                                    <span>Débloquer mes résultats comparatifs</span>
                                   ) : (
-                                    <span>{ui.receiveCodeBtn}</span>
+                                    <span>Recevoir mon code par SMS</span>
                                   )}
                                 </button>
                               </div>
                             ) : (
-                              <div className="space-y-4">
-                                {codeSentByEmail ? (
-                                  <div className="bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 p-3.5 rounded-xl leading-relaxed flex items-start space-x-2.5 shadow-2xs">
-                                    <span className="text-base leading-none">📬</span>
-                                    <div>
-                                      <strong className="font-bold text-emerald-950 block mb-0.5">{ui.codeSentTitle || "Code envoyé par e-mail !"}</strong>
-                                      <span className="text-[11px] text-emerald-900">{ui.codeSentBody.replace('{email}', formData.email)} N'oubliez pas de vérifier vos spams ou courriers indésirables.</span>
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <div className="bg-amber-50/90 border border-amber-300 text-xs text-amber-950 p-3.5 rounded-xl leading-relaxed space-y-2.5 shadow-2xs">
-                                    <div className="flex items-start space-x-2.5">
-                                      <span className="text-base leading-none">⚡</span>
-                                      <div className="flex-1">
-                                        <strong className="font-bold text-amber-950 block mb-0.5">Mode démonstration / E-mail non envoyé</strong>
-                                        <p className="text-[11px] text-amber-900 leading-snug">
-                                          Le service d'envoi d'e-mails (SMTP) n'est pas actif dans cet environnement de test. Votre code de sécurité a été généré ci-dessous pour débloquer votre comparatif :
-                                        </p>
-                                      </div>
-                                    </div>
-                                    {fallbackDevCode && (
-                                      <div className="flex items-center justify-between bg-white border border-amber-200 rounded-xl p-2.5 shadow-2xs">
-                                        <span className="text-[11px] font-semibold text-fennec-dark">Code de vérification :</span>
-                                        <div className="flex items-center space-x-2">
-                                          <span className="font-mono text-base font-black tracking-widest text-fennec-terracotta bg-amber-50 px-2.5 py-1 rounded-lg border border-amber-200">
-                                            {fallbackDevCode}
-                                          </span>
-                                          <button
-                                            type="button"
-                                            onClick={() => setVerificationCodeInput(fallbackDevCode)}
-                                            className="text-[11px] font-bold text-fennec-terracotta hover:underline cursor-pointer"
-                                          >
-                                            Insérer
-                                          </button>
-                                        </div>
-                                      </div>
-                                    )}
-                                  </div>
-                                )}
-
-                                <div className="space-y-1">
-                                  <label className="text-[10px] font-black text-fennec-brown uppercase tracking-wider block">{ui.enterCodeLabel}</label>
-                                  <input 
-                                    type="text" 
-                                    maxLength={4}
-                                    placeholder="Ex: 8392"
-                                    value={verificationCodeInput}
-                                    onChange={(e) => setVerificationCodeInput(e.target.value)}
-                                    className="w-full text-center tracking-[0.5em] font-mono bg-white border border-fennec-cream/80 rounded-xl px-3 py-3 text-sm text-fennec-dark focus:ring-1 focus:ring-fennec-terracotta"
-                                  />
-                                </div>
-
-                                {verificationError && (
-                                  <div className="text-[11px] font-semibold text-fennec-red bg-red-50 p-2.5 rounded-xl border border-red-200">
-                                    {verificationError}
-                                  </div>
-                                )}
-
-                                <button
-                                  type="button"
-                                  disabled={isSendingCode}
-                                  onClick={async () => {
-                                    if (!verificationCodeInput || verificationCodeInput.length < 4) {
-                                      setVerificationError(ui.errEnter4Digits);
+                              <SmsOtpCodeStep
+                                phoneDisplay={validateInternationalPhone(formData.phone, phoneDialCode).international || formData.phone}
+                                codeValue={verificationCodeInput}
+                                onCodeChange={(v) => {
+                                  setVerificationCodeInput(v);
+                                  if (verificationError) setVerificationError(null);
+                                }}
+                                expiresAtMs={otpExpiresAt}
+                                resendAvailableAtMs={otpResendAvailableAt}
+                                statusMessage={otpStatusMessage}
+                                errorMessage={verificationError}
+                                isVerifying={isSendingCode}
+                                isResending={isSendingCode}
+                                isVerified={isPhoneAlreadyVerified(formData.phone, phoneDialCode)}
+                                attemptsRemaining={otpAttemptsRemaining}
+                                verifyButtonLabel={ui.validateCodeBtn || 'Valider mon code SMS'}
+                                editDetailsLabel={ui.editDetailsBtn || 'Modifier mes coordonnées'}
+                                onEditDetails={() => {
+                                  setVerificationStep('details');
+                                  setVerificationError(null);
+                                }}
+                                onVerify={async () => {
+                                  const cleanCode = verificationCodeInput.replace(/\D/g, '');
+                                  if (cleanCode.length !== 6) {
+                                    setVerificationError(OTP_UI_MESSAGES.INCORRECT);
+                                    return;
+                                  }
+                                  setVerificationError(null);
+                                  setIsSendingCode(true);
+                                  try {
+                                    const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
+                                    const targetPhone = phoneCheck.e164 || formData.phone;
+                                    const { ok, data } = await verifySmsOtp({
+                                      phone: targetPhone,
+                                      phoneDialCode,
+                                      code: cleanCode,
+                                      challengeToken: otpChallengeToken,
+                                    });
+                                    setIsSendingCode(false);
+                                    if (!ok || !data.verified) {
+                                      setVerificationError(data.error || OTP_UI_MESSAGES.INCORRECT);
+                                      setOtpAttemptsRemaining(typeof data.attemptsRemaining === 'number' ? data.attemptsRemaining : null);
                                       return;
                                     }
-                                    setVerificationError(null);
-                                    setIsSendingCode(true);
-
-                                    try {
-                                      const { ok, data } = await verifyVerificationCode({
-                                        channel: 'email',
-                                        email: formData.email,
-                                        phone: formData.phone,
-                                        code: verificationCodeInput,
-                                        verificationToken
-                                      });
-                                      setIsSendingCode(false);
-
-                                      if (!ok || !data.verified) {
-                                        setVerificationError(data.error || ui.errIncorrectCode);
-                                        return;
-                                      }
-
-                                      setIsEmailVerified(true);
-                                      setIsAnalyzing(true);
-                                    } catch {
-                                      setIsSendingCode(false);
-                                      setVerificationError(ui.errVerifyCode);
+                                    setVerifiedPhoneE164(data.phone || targetPhone);
+                                    setIsEmailVerified(true);
+                                    setOtpStatusMessage(data.message || OTP_UI_MESSAGES.VERIFIED);
+                                    setIsAnalyzing(true);
+                                  } catch {
+                                    setIsSendingCode(false);
+                                    setVerificationError(ui.errVerifyCode);
+                                  }
+                                }}
+                                onResend={async () => {
+                                  setIsSendingCode(true);
+                                  setVerificationError(null);
+                                  try {
+                                    const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
+                                    const targetPhone = phoneCheck.e164 || formData.phone;
+                                    const { ok, data } = await sendSmsOtp({
+                                      phone: targetPhone,
+                                      phoneDialCode,
+                                      isResend: true,
+                                    });
+                                    setIsSendingCode(false);
+                                    if (!ok || !data.success) {
+                                      setVerificationError(data.error || ui.errSendingCode);
+                                      return;
                                     }
-                                  }}
-                                  className="w-full py-3 bg-fennec-red hover:bg-red-600 text-white font-display font-bold rounded-xl text-xs uppercase tracking-wider transition-all shadow-md shadow-fennec-red/25 flex items-center justify-center cursor-pointer"
-                                >
-                                  {isSendingCode ? ui.verifyingBtn : ui.validateCodeBtn}
-                                </button>
-
-                                <div className="flex items-center justify-between pt-1 text-[11px]">
-                                  <button 
-                                    type="button"
-                                    onClick={() => setVerificationStep('details')}
-                                    className="text-fennec-dark/60 hover:text-fennec-dark underline font-semibold cursor-pointer"
-                                  >
-                                    {ui.editDetailsBtn}
-                                  </button>
-                                  <button 
-                                    type="button"
-                                    disabled={isSendingCode}
-                                    onClick={async () => {
-                                      setIsSendingCode(true);
-                                      setVerificationError(null);
-                                      try {
-                                        const { ok, data } = await dispatchVerificationCode({
-                                          channel: 'email',
-                                          email: formData.email,
-                                          firstName: formData.firstName,
-                                          lastName: formData.lastName,
-                                          phone: formData.phone,
-                                        });
-                                        setIsSendingCode(false);
-                                        if (ok && data.success) {
-                                          if (data.verificationToken) setVerificationToken(data.verificationToken);
-                                          const isDelivered = !!data.emailSent;
-                                          setCodeSentByEmail(isDelivered);
-                                          const fallback = data.fallbackCode || data.devCodeNotice || null;
-                                          setFallbackDevCode(fallback);
-                                          if (!isDelivered && fallback) {
-                                            setVerificationCodeInput(fallback);
-                                          }
-                                        }
-                                      } catch {
-                                        setIsSendingCode(false);
-                                      }
-                                    }}
-                                    className="text-fennec-terracotta hover:text-fennec-dark underline font-bold cursor-pointer"
-                                  >
-                                    {isSendingCode ? "Envoi..." : "Renvoyer le code"}
-                                  </button>
-                                </div>
-                              </div>
+                                    setOtpChallengeToken(data.challengeToken || null);
+                                    setOtpExpiresAt(data.expiresAt || Date.now() + 5 * 60 * 1000);
+                                    setOtpResendAvailableAt(data.resendAvailableAt || Date.now() + 60 * 1000);
+                                    setOtpStatusMessage(data.message || OTP_UI_MESSAGES.RESENT);
+                                    setOtpAttemptsRemaining(null);
+                                    setVerificationCodeInput('');
+                                  } catch {
+                                    setIsSendingCode(false);
+                                    setVerificationError(ui.errContactServer);
+                                  }
+                                }}
+                              />
                             )}
 
                             {/* Balloon notification from Fenny */}
@@ -4287,33 +4392,96 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
 
               {/* Savings Highlighter Badge (authoritative shared calculation) */}
               {bestValueCaisse && (
-                <div className={`border rounded-2xl p-5 flex flex-col sm:flex-row items-center sm:justify-between text-center sm:text-left gap-4 ${
+                <div className={`border rounded-2xl p-5 flex flex-col gap-4 ${
                   savingsSummary.status === 'positive'
-                    ? 'bg-emerald-50/70 border-emerald-200'
+                    ? 'bg-emerald-50/80 border-emerald-200'
                     : savingsSummary.status === 'more_expensive'
-                      ? 'bg-amber-50/70 border-amber-200'
+                      ? 'bg-amber-50/80 border-amber-200'
                       : 'bg-fennec-cream/25 border-fennec-cream'
                 }`}>
-                  <div className="flex items-center space-x-3.5">
-                    <div className={`p-2.5 rounded-xl ${
-                      savingsSummary.status === 'positive'
-                        ? 'bg-emerald-100 text-emerald-700'
-                        : 'bg-fennec-cream text-fennec-terracotta'
-                    }`}>
-                      <Sparkles className="w-6 h-6" />
+                  <div className="flex flex-col sm:flex-row items-center sm:justify-between text-center sm:text-left gap-4">
+                    <div className="flex items-center space-x-3.5">
+                      <div className={`p-2.5 rounded-xl shrink-0 ${
+                        savingsSummary.status === 'positive'
+                          ? 'bg-emerald-100 text-emerald-700'
+                          : savingsSummary.status === 'more_expensive'
+                            ? 'bg-amber-100 text-amber-700'
+                            : 'bg-fennec-cream text-fennec-terracotta'
+                      }`}>
+                        <Sparkles className="w-6 h-6" />
+                      </div>
+                      <div>
+                        <h4 className={`font-display font-black text-base md:text-lg ${
+                          savingsSummary.status === 'positive'
+                            ? 'text-emerald-900'
+                            : savingsSummary.status === 'more_expensive'
+                              ? 'text-amber-900'
+                              : 'text-fennec-dark'
+                        }`}>
+                          {savingsSummary.summaryBannerTitleFr}
+                        </h4>
+                        <p className="text-xs text-fennec-dark/75 mt-0.5">
+                          {savingsSummary.summaryBannerDescFr}
+                        </p>
+                      </div>
                     </div>
-                    <div>
-                      <h4 className="font-display font-bold text-base text-fennec-dark">
-                        {savingsSummary.summaryBannerTitleFr}
-                      </h4>
-                      <p className="text-xs text-fennec-dark/75">
-                        {savingsSummary.summaryBannerDescFr}
-                      </p>
+                    <div className="px-4 py-2 bg-fennec-dark text-white rounded-xl font-display font-black text-xs uppercase tracking-wider shadow-xs shrink-0">
+                      {ui.smartAdviceBadge}
                     </div>
                   </div>
-                  <div className="px-4 py-2 bg-fennec-dark text-white rounded-xl font-display font-black text-xs uppercase tracking-wider shadow-xs">
-                    {ui.smartAdviceBadge}
-                  </div>
+
+                  {savingsSummary.comparable && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 border-t border-black/5 text-left">
+                      <div className="bg-white/80 rounded-xl px-3 py-2 border border-fennec-cream/60">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-fennec-brown block">
+                          Prime actuelle
+                        </span>
+                        <span className="font-display font-bold text-sm text-fennec-dark">
+                          {savingsSummary.currentFormatted}/mois
+                        </span>
+                      </div>
+                      <div className="bg-white/80 rounded-xl px-3 py-2 border border-fennec-cream/60">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-fennec-brown block">
+                          Meilleure offre
+                        </span>
+                        <span className="font-display font-bold text-sm text-fennec-dark">
+                          {savingsSummary.proposedFormatted}/mois
+                        </span>
+                      </div>
+                      <div className="bg-white/80 rounded-xl px-3 py-2 border border-fennec-cream/60">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-fennec-brown block">
+                          {savingsSummary.status === 'more_expensive' ? 'Surcoût mensuel' : 'Économie mensuelle'}
+                        </span>
+                        <span className={`font-display font-bold text-sm ${
+                          savingsSummary.status === 'positive'
+                            ? 'text-emerald-700'
+                            : savingsSummary.status === 'more_expensive'
+                              ? 'text-amber-700'
+                              : 'text-fennec-dark'
+                        }`}>
+                          {savingsSummary.monthlyFormatted}
+                        </span>
+                      </div>
+                      <div className={`rounded-xl px-3 py-2 border ${
+                        savingsSummary.status === 'positive'
+                          ? 'bg-emerald-600 text-white border-emerald-700 shadow-xs'
+                          : savingsSummary.status === 'more_expensive'
+                            ? 'bg-amber-600 text-white border-amber-700 shadow-xs'
+                            : 'bg-white/80 text-fennec-dark border-fennec-cream/60'
+                      }`}>
+                        <span className={`text-[10px] font-bold uppercase tracking-wider block ${
+                          savingsSummary.status === 'positive' || savingsSummary.status === 'more_expensive'
+                            ? 'text-white/90'
+                            : 'text-fennec-brown'
+                        }`}>
+                          {savingsSummary.status === 'more_expensive' ? 'SURCOÛT ANNUEL' : 'ÉCONOMIE ANNUELLE'}
+                        </span>
+                        <span className="font-display font-black text-base">
+                          {savingsSummary.annualFormatted}
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -4335,11 +4503,17 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                 )}
 
                 {calculatedResults.map((caisse, index) => {
-                  const isCheapest = index === 0 && filters.sortBy === 'price';
+                  const isCheapest = bestValueCaisse ? caisse.id === bestValueCaisse.id : index === 0 && filters.sortBy === 'price';
+                  const offerSavings = computeHealthSavings({
+                    hasCurrentInsurer: filters.hasCurrentInsurer,
+                    userProvidedCurrentPremium: userHasEditedCurrentPremium,
+                    currentPremium: effectiveCurrentPremiumVal,
+                    proposedPremium: caisse.computedPremium,
+                  });
                   return (
                     <div 
                       key={caisse.id}
-                      className={`bg-white rounded-3xl border transition-all duration-300 relative overflow-hidden flex flex-col sm:flex-row justify-between p-6 gap-6 items-center ${
+                      className={`bg-white rounded-3xl border transition-all duration-300 relative overflow-hidden flex flex-col p-6 gap-4 ${
                         isCheapest 
                           ? 'border-2 border-fennec-terracotta shadow-md bg-fennec-cream/5' 
                           : 'border-fennec-cream/40 shadow-xs hover:border-fennec-tan hover:shadow-md'
@@ -4353,109 +4527,157 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                         </span>
                       )}
 
-                      {/* Left: Brand logo & satisfaction */}
-                      <div className="flex flex-col sm:flex-row items-center space-y-4 sm:space-y-0 sm:space-x-4 w-full sm:w-auto">
-                        {/* Real circular insurer logo badge */}
-                        <CompanyLogo id={caisse.insurerId || caisse.id || caisse.name} className="w-20 h-20 shrink-0" />
+                      <div className="flex flex-col sm:flex-row justify-between gap-6 items-center w-full">
+                        {/* Left: Brand logo & satisfaction */}
+                        <div className="flex flex-col sm:flex-row items-center space-y-4 sm:space-y-0 sm:space-x-4 w-full sm:w-auto">
+                          {/* Real circular insurer logo badge */}
+                          <CompanyLogo id={caisse.insurerId || caisse.id || caisse.name} className="w-20 h-20 shrink-0" />
 
-                        <div className="text-center sm:text-left">
-                          <div className="flex items-center flex-wrap gap-2 mt-1 justify-center sm:justify-start">
-                            <h4 className="font-display font-bold text-lg text-fennec-dark flex items-center">
-                              {caisse.name}
-                            </h4>
-                            
-{/* MODIFICATION: Display exact model name (realModelName) matching the offer model shown at bottom */}
-{(caisse.realModelName || caisse.modelType) && (
-  <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider bg-fennec-tan/30 text-fennec-dark border border-fennec-tan/50">
-    {caisse.realModelName || (caisse.modelType === 'telemed' ? ui.modelTelemedLabel2 : caisse.modelType === 'hmo' ? ui.modelHmoLabel2 : caisse.modelType === 'family' ? ui.modelFamilyLabel2 : ui.modelStandardLabel2)}
-  </span>
-)}
-                          </div>
-                          <p className="text-xs text-fennec-brown font-medium mt-0.5 line-clamp-1 max-w-xs truncate">
-                            {caisse.notes}
-                          </p>
-                          
-                          {/* Customer Rating */}
-                          <div className="flex items-center justify-center sm:justify-start mt-2 space-x-1.5">
-                            <div className="flex text-amber-400" title={`Satisfaction : ${caisse.rating} / 6`}>
-                              {Array.from({ length: 6 }).map((_, i) => (
-                                <span key={i} className="text-xs">
-                                  {i < Math.round(caisse.rating) ? '★' : '☆'}
+                          <div className="text-center sm:text-left">
+                            <div className="flex items-center flex-wrap gap-2 mt-1 justify-center sm:justify-start">
+                              <h4 className="font-display font-bold text-lg text-fennec-dark flex items-center">
+                                {caisse.name}
+                              </h4>
+                              
+                              {/* Display exact model name (realModelName) matching the offer model shown at bottom */}
+                              {(caisse.realModelName || caisse.modelType) && (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider bg-fennec-tan/30 text-fennec-dark border border-fennec-tan/50">
+                                  {caisse.realModelName || (caisse.modelType === 'telemed' ? ui.modelTelemedLabel2 : caisse.modelType === 'hmo' ? ui.modelHmoLabel2 : caisse.modelType === 'family' ? ui.modelFamilyLabel2 : ui.modelStandardLabel2)}
                                 </span>
-                              ))}
+                              )}
                             </div>
-                            <span className="text-xs font-bold text-fennec-dark/70">
-                              {caisse.rating.toFixed(1)} / 6
-                            </span>
+                            <p className="text-xs text-fennec-brown font-medium mt-0.5 line-clamp-1 max-w-xs truncate">
+                              {caisse.notes}
+                            </p>
                             
+                            {/* Customer Rating */}
+                            <div className="flex items-center justify-center sm:justify-start mt-2 space-x-1.5">
+                              <div className="flex text-amber-400" title={`Satisfaction : ${caisse.rating} / 6`}>
+                                {Array.from({ length: 6 }).map((_, i) => (
+                                  <span key={i} className="text-xs">
+                                    {i < Math.round(caisse.rating) ? '★' : '☆'}
+                                  </span>
+                                ))}
+                              </div>
+                              <span className="text-xs font-bold text-fennec-dark/70">
+                                {caisse.rating.toFixed(1)} / 6
+                              </span>
+                            </div>
                           </div>
                         </div>
-                      </div>
 
-                      {/* Middle: Prime pricing */}
-                      <div className="text-center sm:text-right shrink-0 space-y-1">
-                        <div>
-                          {caisse.rawPremium && caisse.rawPremium > 0 && (
-                            <span className="text-[11px] text-fennec-dark/70 font-semibold block">
-                              Prime OFSP : <strong className="text-fennec-dark font-extrabold">CHF {caisse.rawPremium.toFixed(2)}</strong> / mois
+                        {/* Middle: Prime pricing */}
+                        <div className="text-center sm:text-right shrink-0 space-y-1">
+                          <div>
+                            {caisse.rawPremium && caisse.rawPremium > 0 && (
+                              <span className="text-[11px] text-fennec-dark/70 font-semibold block">
+                                Prime OFSP : <strong className="text-fennec-dark font-extrabold">CHF {caisse.rawPremium.toFixed(2)}</strong> / mois
+                              </span>
+                            )}
+                            <span className="text-[10px] font-bold tracking-widest text-fennec-brown uppercase block mt-0.5">
+                              {ui.netPriceLabel}
                             </span>
-                          )}
-                          <span className="text-[10px] font-bold tracking-widest text-fennec-brown uppercase block mt-0.5">
-                            {ui.netPriceLabel}
-                          </span>
-                          <div className="flex items-baseline justify-center sm:justify-end min-h-[36px]">
-                            {caisse.computedPremium > 0 ? (
-                              <>
-                                <span className="text-xs font-extrabold text-fennec-dark mr-1">CHF</span>
-                                <span className="text-3xl font-display font-black text-fennec-dark tracking-tight">
-                                  {caisse.computedPremium.toFixed(2)}
+                            <div className="flex items-baseline justify-center sm:justify-end min-h-[36px]">
+                              {caisse.computedPremium > 0 ? (
+                                <>
+                                  <span className="text-xs font-extrabold text-fennec-dark mr-1">CHF</span>
+                                  <span className="text-3xl font-display font-black text-fennec-dark tracking-tight">
+                                    {caisse.computedPremium.toFixed(2)}
+                                  </span>
+                                  <span className="text-xs text-fennec-dark/70 font-semibold ml-1">/ mois</span>
+                                </>
+                              ) : (
+                                <span className="text-sm font-bold text-fennec-brown/80 bg-fennec-cream/40 px-3 py-1 rounded-lg">
+                                  {ui.notAvailableLabel}
                                 </span>
-                                <span className="text-xs text-fennec-dark/70 font-semibold ml-1">/ mois</span>
-                              </>
-                            ) : (
-                              <span className="text-sm font-bold text-fennec-brown/80 bg-fennec-cream/40 px-3 py-1 rounded-lg">
-                                {ui.notAvailableLabel}
+                              )}
+                            </div>
+                            {caisse.computedPremium > 0 && (
+                              <span className="text-[10px] text-emerald-700 font-semibold block">
+                                {ui.envTaxLabel}
                               </span>
                             )}
                           </div>
-                          {caisse.computedPremium > 0 && (
-                            <span className="text-[10px] text-emerald-700 font-semibold block">
-                              {ui.envTaxLabel}
-                            </span>
+
+                          {/* Official OFSP / priminfo Source Notice */}
+                          <div className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-150 text-[9px] text-emerald-800 font-bold">
+                            <span className="w-1 h-1 rounded-full bg-emerald-500 animate-pulse" />
+                            <span>{ui.sourceLabel}</span>
+                          </div>
+
+                          {/* Real retrieved model name */}
+                          {caisse.realModelName && (
+                            <div className="text-[9px] text-fennec-dark/70 font-mono italic block text-center sm:text-right">
+                              {ui.modelLabel} {caisse.realModelName}
+                            </div>
                           )}
                         </div>
 
-                        {/* Official OFSP / priminfo Source Notice */}
-                        <div className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-150 text-[9px] text-emerald-800 font-bold">
-                          <span className="w-1 h-1 rounded-full bg-emerald-500 animate-pulse" />
-                          <span>{ui.sourceLabel}</span>
+                        {/* Right: CTA button */}
+                        <div className="w-full sm:w-auto text-center sm:text-right shrink-0">
+                          <button
+                            disabled={caisse.computedPremium === 0}
+                            onClick={() => handleOpenForm(caisse)}
+                            className={`w-full sm:w-auto inline-flex items-center justify-center px-6 py-3 rounded-full font-display font-bold text-sm shadow-sm transition-all duration-200 ${
+                              caisse.computedPremium === 0
+                                ? 'bg-fennec-cream/40 text-fennec-dark/30 cursor-not-allowed border border-fennec-cream/70'
+                                : isCheapest
+                                ? 'bg-fennec-terracotta hover:bg-fennec-dark text-white shadow-md shadow-fennec-terracotta/15'
+                                : 'bg-fennec-cream hover:bg-fennec-sand text-fennec-dark border border-fennec-tan/40'
+                            }`}
+                          >
+                            <span>{caisse.computedPremium === 0 ? ui.unavailableBtn : ui.getOfferBtn}</span>
+                            <ChevronRight className="w-4 h-4 ml-1.5" />
+                          </button>
                         </div>
+                      </div>
 
-                        {/* Real retrieved model name */}
-                        {caisse.realModelName && (
-                          <div className="text-[9px] text-fennec-dark/70 font-mono italic block text-center sm:text-right">
-                            {ui.modelLabel} {caisse.realModelName}
+                      {/* Individual Per-Offer Dynamic Savings Strip */}
+                      {offerSavings.comparable ? (
+                        <div className={`w-full rounded-2xl px-4 py-3 border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 text-left ${
+                          offerSavings.status === 'positive'
+                            ? 'bg-emerald-50/90 border-emerald-200 text-emerald-950'
+                            : offerSavings.status === 'more_expensive'
+                              ? 'bg-amber-50/90 border-amber-200 text-amber-950'
+                              : 'bg-fennec-cream/25 border-fennec-cream text-fennec-dark'
+                        }`}>
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+                            <span>
+                              Prime actuelle : <strong>{offerSavings.currentFormatted}/mois</strong>
+                            </span>
+                            <span>
+                              Nouvelle prime : <strong>{offerSavings.proposedFormatted}/mois</strong>
+                            </span>
+                            <span>
+                              {offerSavings.status === 'more_expensive' ? 'Surcoût mensuel' : 'Économie mensuelle'} :{' '}
+                              <strong className={
+                                offerSavings.status === 'positive'
+                                  ? 'text-emerald-700'
+                                  : offerSavings.status === 'more_expensive'
+                                    ? 'text-amber-800'
+                                    : 'text-fennec-dark'
+                              }>
+                                {offerSavings.monthlyFormatted}
+                              </strong>
+                            </span>
                           </div>
-                        )}
-                      </div>
-
-                      {/* Right: CTA button */}
-                      <div className="w-full sm:w-auto text-center sm:text-right shrink-0">
-                        <button
-                          disabled={caisse.computedPremium === 0}
-                          onClick={() => handleOpenForm(caisse)}
-                          className={`w-full sm:w-auto inline-flex items-center justify-center px-6 py-3 rounded-full font-display font-bold text-sm shadow-sm transition-all duration-200 ${
-                            caisse.computedPremium === 0
-                              ? 'bg-fennec-cream/40 text-fennec-dark/30 cursor-not-allowed border border-fennec-cream/70'
-                              : isCheapest
-                              ? 'bg-fennec-terracotta hover:bg-fennec-dark text-white shadow-md shadow-fennec-terracotta/15'
-                              : 'bg-fennec-cream hover:bg-fennec-sand text-fennec-dark border border-fennec-tan/40'
-                          }`}
-                        >
-                          <span>{caisse.computedPremium === 0 ? ui.unavailableBtn : ui.getOfferBtn}</span>
-                          <ChevronRight className="w-4 h-4 ml-1.5" />
-                        </button>
-                      </div>
+                          <div className={`px-3 py-1.5 rounded-xl font-display font-black text-xs sm:text-sm tracking-wide shrink-0 text-center ${
+                            offerSavings.status === 'positive'
+                              ? 'bg-emerald-600 text-white shadow-xs'
+                              : offerSavings.status === 'more_expensive'
+                                ? 'bg-amber-600 text-white shadow-xs'
+                                : 'bg-white border border-fennec-cream text-fennec-dark'
+                          }`}>
+                            {offerSavings.status === 'more_expensive'
+                              ? `SURCOÛT ANNUEL : ${offerSavings.annualFormatted}`
+                              : `ÉCONOMIE ANNUELLE : ${offerSavings.annualFormatted}`}
+                          </div>
+                        </div>
+                      ) : offerSavings.status === 'insufficient_data' && filters.hasCurrentInsurer !== false && caisse.computedPremium > 0 ? (
+                        <div className="w-full rounded-xl px-3.5 py-2 bg-fennec-cream/15 border border-fennec-cream/60 text-[11px] text-fennec-brown text-left">
+                          Saisissez votre prime mensuelle actuelle dans le panneau « Ma Situation Actuelle » pour afficher vos économies mensuelles et annuelles sur cette offre.
+                        </div>
+                      ) : null}
 
                     </div>
                   );
@@ -4533,10 +4755,96 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
             {/* Modal Body */}
             <div className="p-6 overflow-y-auto flex-1">
               {!formSubmitted ? (
+                modalVerificationStep === 'code' ? (
+                  <div className="space-y-4">
+                    <SmsOtpCodeStep
+                      phoneDisplay={validateInternationalPhone(formData.phone, phoneDialCode).international || formData.phone}
+                      codeValue={modalOtpCodeInput}
+                      onCodeChange={(v) => {
+                        setModalOtpCodeInput(v);
+                        if (formError) setFormError(null);
+                      }}
+                      expiresAtMs={modalOtpExpiresAt}
+                      resendAvailableAtMs={modalOtpResendAvailableAt}
+                      statusMessage={modalOtpStatusMessage}
+                      errorMessage={formError}
+                      isVerifying={modalIsSendingCode || isSubmittingModal}
+                      isResending={modalIsSendingCode}
+                      isVerified={isPhoneAlreadyVerified(formData.phone, phoneDialCode)}
+                      attemptsRemaining={modalOtpAttemptsRemaining}
+                      verifyButtonLabel={ui.submitOfferBtn || 'Confirmer et obtenir mon offre'}
+                      editDetailsLabel="Modifier mon numéro ou mes informations"
+                      onEditDetails={() => {
+                        setModalVerificationStep('details');
+                        setFormError(null);
+                      }}
+                      onVerify={handleModalVerifySmsOtp}
+                      onResend={async () => {
+                        setModalIsSendingCode(true);
+                        setFormError(null);
+                        try {
+                          const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
+                          const targetPhone = phoneCheck.e164 || formData.phone;
+                          const { ok, data } = await sendSmsOtp({
+                            phone: targetPhone,
+                            phoneDialCode,
+                            isResend: true,
+                          });
+                          setModalIsSendingCode(false);
+                          if (!ok || !data.success) {
+                            setFormError(data.error || "Impossible de renvoyer le code SMS.");
+                            return;
+                          }
+                          setModalOtpChallengeToken(data.challengeToken || null);
+                          setModalOtpExpiresAt(data.expiresAt || Date.now() + 5 * 60 * 1000);
+                          setModalOtpResendAvailableAt(data.resendAvailableAt || Date.now() + 60 * 1000);
+                          setModalOtpStatusMessage(data.message || OTP_UI_MESSAGES.RESENT);
+                          setModalOtpAttemptsRemaining(null);
+                          setModalOtpCodeInput('');
+                        } catch {
+                          setModalIsSendingCode(false);
+                          setFormError("Erreur réseau lors de l'envoi du SMS.");
+                        }
+                      }}
+                    />
+                  </div>
+                ) : (
                 <form onSubmit={handleFormSubmit} className="space-y-4">
                   <p className="text-xs text-fennec-dark/85 leading-relaxed">
                     {ui.modalIntroText.replace('{insurer}', selectedCaisse.name).replace('{model}', selectedCaisse.realModelName || 'LAMal').replace('{franchise}', String(filters.franchise)).replace('{canton}', filters.canton)}
                   </p>
+
+                  {selectedCaisseSavings && selectedCaisseSavings.comparable && (
+                    <div className={`rounded-2xl p-3.5 border text-xs space-y-1.5 ${
+                      selectedCaisseSavings.status === 'positive'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                        : selectedCaisseSavings.status === 'more_expensive'
+                          ? 'bg-amber-50 border-amber-200 text-amber-950'
+                          : 'bg-fennec-cream/20 border-fennec-cream text-fennec-dark'
+                    }`}>
+                      <div className="flex flex-wrap justify-between gap-2">
+                        <span>Prime actuelle : <strong>{selectedCaisseSavings.currentFormatted}/mois</strong></span>
+                        <span>Nouvelle prime : <strong>{selectedCaisseSavings.proposedFormatted}/mois</strong></span>
+                      </div>
+                      <div className="flex flex-wrap justify-between items-center gap-2 pt-1 border-t border-black/10">
+                        <span>
+                          {selectedCaisseSavings.status === 'more_expensive' ? 'Surcoût mensuel' : 'Économie mensuelle'} :{' '}
+                          <strong>{selectedCaisseSavings.monthlyFormatted}</strong>
+                        </span>
+                        <span className={`font-display font-black text-xs px-2.5 py-1 rounded-lg ${
+                          selectedCaisseSavings.status === 'positive'
+                            ? 'bg-emerald-600 text-white'
+                            : selectedCaisseSavings.status === 'more_expensive'
+                              ? 'bg-amber-600 text-white'
+                              : 'bg-white border border-fennec-cream text-fennec-dark'
+                        }`}>
+                          {selectedCaisseSavings.status === 'more_expensive'
+                            ? `SURCOÛT ANNUEL : ${selectedCaisseSavings.annualFormatted}`
+                            : `ÉCONOMIE ANNUELLE : ${selectedCaisseSavings.annualFormatted}`}
+                        </span>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-2 gap-4">
                     <div className="modal-stagger-item space-y-1.5">
@@ -4592,9 +4900,16 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                       compact
                       phone={formData.phone}
                       phoneDialCode={phoneDialCode}
+                      verifiedPhoneE164={verifiedPhoneE164}
                       onPhoneChange={(val, dial) => {
                         setFormData((prev) => ({ ...prev, phone: val }));
                         setPhoneDialCode(dial);
+                        const check = validateInternationalPhone(val, dial);
+                        if (verifiedPhoneE164 && check.valid && check.e164 && check.e164 !== verifiedPhoneE164) {
+                          setVerifiedPhoneE164(null);
+                          setIsEmailVerified(false);
+                          clearStoredOtpProofToken();
+                        }
                       }}
                       address={address}
                       onAddressChange={setAddress}
@@ -4640,17 +4955,24 @@ export default function HealthComparator({ isEmbedded = false, initialCanton, on
                   <div className="modal-stagger-item pt-2">
                     <button
                       type="submit"
-                      disabled={isSubmittingModal}
+                      disabled={isSubmittingModal || modalIsSendingCode}
                       className="w-full py-3.5 bg-fennec-terracotta hover:bg-fennec-dark text-white font-display font-extrabold text-sm rounded-full shadow-md shadow-fennec-terracotta/20 transition-all flex items-center justify-center space-x-2 disabled:opacity-60"
                     >
-                      {isSubmittingModal ? <Loader2 className="w-4 h-4 animate-spin" /> : <PhoneCall className="w-4 h-4" />}
-                      <span>{isSubmittingModal ? "Envoi en cours..." : ui.submitOfferBtn}</span>
+                      {isSubmittingModal || modalIsSendingCode ? <Loader2 className="w-4 h-4 animate-spin" /> : <PhoneCall className="w-4 h-4" />}
+                      <span>
+                        {isSubmittingModal || modalIsSendingCode
+                          ? "Envoi en cours..."
+                          : isPhoneAlreadyVerified(formData.phone, phoneDialCode)
+                          ? ui.submitOfferBtn
+                          : "Vérifier mon numéro et recevoir l'offre"}
+                      </span>
                     </button>
                     <span className="text-[10px] text-fennec-dark/50 text-center block mt-2">
                       {ui.privacyNote2}
                     </span>
                   </div>
                 </form>
+                )
               ) : (
                 <div className="text-center py-6 space-y-4">
                   <div className="inline-flex p-3 bg-emerald-100 text-emerald-600 rounded-full border border-emerald-200">

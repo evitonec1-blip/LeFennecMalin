@@ -10,9 +10,18 @@ import { calculateSwiss3rdPillarSimulation } from '../utils/swissTax';
 import { useLanguage } from '../i18n/LanguageContext';
 import { teleportToTop } from '../utils/scrollUtils';
 import StructuredContactFields from './StructuredContactFields';
+import SmsOtpCodeStep from './SmsOtpCodeStep';
 import { validateInternationalPhone } from '../utils/phoneValidation';
 import { StructuredAddress, validateAddressStructure, verifyRealAddressOnServer } from '../utils/addressValidation';
-import { dispatchVerificationCode, verifyVerificationCode } from '../utils/verificationService';
+import {
+  sendSmsOtp,
+  verifySmsOtp,
+  getOtpStatus,
+  buildOtpAuthHeaders,
+  getStoredOtpProofToken,
+  clearStoredOtpProofToken,
+  OTP_UI_MESSAGES,
+} from '../utils/verificationService';
 import fenyWinking from '../assets/images/Gemini_Generated_Image_qxhpmlqxhpmlqxhp.png';
 import fenyThinking from '../assets/images/feny_thinking_1783331247759.jpg';
 import fenyAvatar from '../assets/images/feny_mascot_avatar_1783245725195.jpg';
@@ -2245,16 +2254,17 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
   const [expandedCompany, setExpandedCompany] = useState<string | null>(null);
   const [offersTab, setOffersTab] = useState<'all' | 'yield' | 'guaranteed' | 'partner'>('all');
 
-  // Verification states (Email active, SMS-ready architecture)
+  // Verification states (SMS OTP active via Textbee)
   const [verificationStep, setVerificationStep] = useState<'details' | 'code'>('details');
   const [verificationCodeInput, setVerificationCodeInput] = useState<string>('');
   const [verificationError, setVerificationError] = useState<string | null>(null);
   const [isSendingCode, setIsSendingCode] = useState<boolean>(false);
-  const [verificationToken, setVerificationToken] = useState<string | null>(null);
-  const [codeSentByEmail, setCodeSentByEmail] = useState<boolean>(false);
-  const [fallbackDevCode, setFallbackDevCode] = useState<string | null>(null);
-  const [modalCodeSentByEmail, setModalCodeSentByEmail] = useState<boolean>(false);
-  const [modalFallbackDevCode, setModalFallbackDevCode] = useState<string | null>(null);
+  const [otpChallengeToken, setOtpChallengeToken] = useState<string | null>(null);
+  const [otpExpiresAt, setOtpExpiresAt] = useState<number | null>(null);
+  const [otpResendAvailableAt, setOtpResendAvailableAt] = useState<number | null>(null);
+  const [otpStatusMessage, setOtpStatusMessage] = useState<string | null>(null);
+  const [otpAttemptsRemaining, setOtpAttemptsRemaining] = useState<number | null>(null);
+  const [verifiedPhoneE164, setVerifiedPhoneE164] = useState<string | null>(null);
   const [consentAccepted, setConsentAccepted] = useState<boolean>(false);
   const [isEmailVerified, setIsEmailVerified] = useState<boolean>(false);
 
@@ -2286,10 +2296,35 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
   const [formSubmitted, setFormSubmitted] = useState(false);
   const [modalVerificationStep, setModalVerificationStep] = useState<'details' | 'code'>('details');
   const [modalVerificationCodeInput, setModalVerificationCodeInput] = useState<string>('');
-  const [modalVerificationToken, setModalVerificationToken] = useState<string | null>(null);
+  const [modalOtpChallengeToken, setModalOtpChallengeToken] = useState<string | null>(null);
+  const [modalOtpExpiresAt, setModalOtpExpiresAt] = useState<number | null>(null);
+  const [modalOtpResendAvailableAt, setModalOtpResendAvailableAt] = useState<number | null>(null);
+  const [modalOtpStatusMessage, setModalOtpStatusMessage] = useState<string | null>(null);
+  const [modalOtpAttemptsRemaining, setModalOtpAttemptsRemaining] = useState<number | null>(null);
   const [modalIsSendingCode, setModalIsSendingCode] = useState<boolean>(false);
   const [modalConsentAccepted, setModalConsentAccepted] = useState<boolean>(false);
   const [isSubmittingModal, setIsSubmittingModal] = useState<boolean>(false);
+
+  // Restore verified phone session status on mount without re-prompting
+  useEffect(() => {
+    let active = true;
+    getOtpStatus()
+      .then(({ ok, data }) => {
+        if (!active || !ok || !data?.verified || !data.phone) return;
+        setIsEmailVerified(true);
+        setVerifiedPhoneE164(data.phone);
+        setFormData((prev) => ({
+          ...prev,
+          phone: prev.phone || data.phone || '',
+        }));
+      })
+      .catch(() => {
+        // Ignore mount status check failures
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     let intervalId: NodeJS.Timeout;
@@ -2588,7 +2623,9 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     setFormError(null);
     setModalVerificationStep('details');
     setModalVerificationCodeInput('');
-    setModalVerificationToken(null);
+    setModalOtpChallengeToken(null);
+    setModalOtpAttemptsRemaining(null);
+    setModalOtpStatusMessage(null);
     setModalIsSendingCode(false);
     setModalConsentAccepted(consentAccepted);
     teleportToTop();
@@ -2599,7 +2636,8 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     setFormError(null);
     setModalVerificationStep('details');
     setModalVerificationCodeInput('');
-    setModalVerificationToken(null);
+    setModalOtpChallengeToken(null);
+    setModalOtpAttemptsRemaining(null);
     setModalIsSendingCode(false);
     setModalConsentAccepted(false);
   };
@@ -2635,6 +2673,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     return {
       type,
       submissionId: submissionIdRef.current,
+      otpProofToken: getStoredOtpProofToken() || undefined,
       lead: {
         ...formData,
         phone: phoneValidation.e164 || formData.phone,
@@ -2684,10 +2723,13 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     };
   };
 
+  const currentPhoneValidation = validateInternationalPhone(formData.phone, phoneDialCode);
   const isModalEmailAlreadyVerified = Boolean(
     isEmailVerified &&
-    verifiedEmailRef.current &&
-    verifiedEmailRef.current === formData.email.trim().toLowerCase()
+    verifiedPhoneE164 &&
+    currentPhoneValidation.valid &&
+    currentPhoneValidation.e164 &&
+    currentPhoneValidation.e164 === verifiedPhoneE164
   );
 
   const submitVerifiedLifeLead = async (normalizedAddress?: StructuredAddress) => {
@@ -2700,8 +2742,10 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     try {
       const submitRes = await fetch('/api/submit-lead/', {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
+          ...buildOtpAuthHeaders(),
         },
         body: JSON.stringify(
           buildLifeLeadPayload('life_plan_selected', {
@@ -2726,7 +2770,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     }
   };
 
-  const handleModalSendCode = async () => {
+  const handleModalSendCode = async (isResend = false) => {
     if (!formData.firstName.trim() || !formData.lastName.trim() || !formData.email.trim()) {
       setFormError(ui.errFillRequired);
       return;
@@ -2749,7 +2793,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
     setFormData((p) => ({ ...p, phone: phoneCheck.e164! }));
     setFormError(null);
 
-    if (isModalEmailAlreadyVerified) {
+    if (!isResend && isModalEmailAlreadyVerified) {
       setIsSubmittingModal(true);
       let verifiedAddress = address;
       if (!verifiedAddress.verified) {
@@ -2789,29 +2833,22 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
         }
       }
 
-      const { ok, data } = await dispatchVerificationCode({
-        channel: 'email',
-        email: formData.email,
-        firstName: formData.firstName,
-        lastName: formData.lastName,
+      const { ok, data } = await sendSmsOtp({
         phone: phoneCheck.e164,
+        phoneDialCode,
+        isResend,
       });
       if (!ok || !data.success) {
         setFormError(data.error || ui.errSendingCode);
         setModalIsSendingCode(false);
         return;
       }
-      if (data.verificationToken) setModalVerificationToken(data.verificationToken);
-
-      const isDelivered = !!data.emailSent;
-      setModalCodeSentByEmail(isDelivered);
-      const fallback = data.fallbackCode || data.devCodeNotice || null;
-      setModalFallbackDevCode(fallback);
-      if (!isDelivered && fallback) {
-        setModalVerificationCodeInput(fallback);
-      } else {
-        setModalVerificationCodeInput('');
-      }
+      setModalOtpChallengeToken(data.challengeToken || null);
+      setModalOtpExpiresAt(data.expiresAt || Date.now() + 5 * 60 * 1000);
+      setModalOtpResendAvailableAt(data.resendAvailableAt || Date.now() + 60 * 1000);
+      setModalOtpStatusMessage(data.message || (isResend ? OTP_UI_MESSAGES.RESENT : OTP_UI_MESSAGES.SENT));
+      setModalOtpAttemptsRemaining(null);
+      setModalVerificationCodeInput('');
 
       setModalIsSendingCode(false);
       setModalVerificationStep('code');
@@ -2822,29 +2859,35 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
   };
 
   const handleModalVerifyCode = async () => {
-    if (!modalVerificationCodeInput || modalVerificationCodeInput.length < 4) {
-      setFormError(ui.errEnter4Digits);
+    const cleanCode = modalVerificationCodeInput.replace(/\D/g, '');
+    if (cleanCode.length !== 6) {
+      setFormError(OTP_UI_MESSAGES.INCORRECT);
       return;
     }
     setFormError(null);
     setModalIsSendingCode(true);
 
     try {
-      const { ok, data } = await verifyVerificationCode({
-        channel: 'email',
-        email: formData.email,
-        code: modalVerificationCodeInput,
-        verificationToken: modalVerificationToken,
+      const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
+      const targetPhone = phoneCheck.e164 || formData.phone;
+      const { ok, data } = await verifySmsOtp({
+        phone: targetPhone,
+        phoneDialCode,
+        code: cleanCode,
+        challengeToken: modalOtpChallengeToken,
       });
       setModalIsSendingCode(false);
 
       if (!ok || !data.verified) {
-        setFormError(data.error || ui.errIncorrectCode);
+        setFormError(data.error || OTP_UI_MESSAGES.INCORRECT);
+        setModalOtpAttemptsRemaining(typeof data.attemptsRemaining === 'number' ? data.attemptsRemaining : null);
         return;
       }
 
       verifiedEmailRef.current = formData.email.trim().toLowerCase();
+      setVerifiedPhoneE164(data.phone || targetPhone);
       setIsEmailVerified(true);
+      setModalOtpStatusMessage(data.message || OTP_UI_MESSAGES.VERIFIED);
 
       await submitVerifiedLifeLead();
     } catch {
@@ -4103,9 +4146,16 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                 <StructuredContactFields
                                   phone={formData.phone}
                                   phoneDialCode={phoneDialCode}
+                                  verifiedPhoneE164={verifiedPhoneE164}
                                   onPhoneChange={(val, dial) => {
                                     setFormData((p) => ({ ...p, phone: val }));
                                     setPhoneDialCode(dial);
+                                    const check = validateInternationalPhone(val, dial);
+                                    if (verifiedPhoneE164 && check.valid && check.e164 && check.e164 !== verifiedPhoneE164) {
+                                      setVerifiedPhoneE164(null);
+                                      setIsEmailVerified(false);
+                                      clearStoredOtpProofToken();
+                                    }
                                   }}
                                   address={address}
                                   onAddressChange={setAddress}
@@ -4148,7 +4198,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                     }
                                     const addrCheck = validateAddressStructure(address);
                                     if (!addrCheck.valid) {
-                                      setVerificationError(addrCheck.firstError || "Veuillez compléter votre adresse postale (numéro, rue, code postal, ville, pays).");
+                                      setVerificationError(addrCheck.firstError || "Veuillez compléter votre adresse postale (rue, numéro, code postal, ville, pays).");
                                       return;
                                     }
                                     if (!consentAccepted) {
@@ -4176,29 +4226,27 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                         }
                                       }
 
-                                      const { ok, data } = await dispatchVerificationCode({
-                                        channel: 'email',
-                                        email: formData.email,
-                                        firstName: formData.firstName,
-                                        lastName: formData.lastName,
+                                      if (isModalEmailAlreadyVerified) {
+                                        setIsSendingCode(false);
+                                        setIsAnalyzing(true);
+                                        return;
+                                      }
+
+                                      const { ok, data } = await sendSmsOtp({
                                         phone: phoneCheck.e164,
+                                        phoneDialCode,
                                       });
                                       if (!ok || !data.success) {
                                         setVerificationError(data.error || ui.errSendingCode);
                                         setIsSendingCode(false);
                                         return;
                                       }
-                                      if (data.verificationToken) setVerificationToken(data.verificationToken);
-
-                                      const isDelivered = !!data.emailSent;
-                                      setCodeSentByEmail(isDelivered);
-                                      const fallback = data.fallbackCode || data.devCodeNotice || null;
-                                      setFallbackDevCode(fallback);
-                                      if (!isDelivered && fallback) {
-                                        setVerificationCodeInput(fallback);
-                                      } else {
-                                        setVerificationCodeInput('');
-                                      }
+                                      setOtpChallengeToken(data.challengeToken || null);
+                                      setOtpExpiresAt(data.expiresAt || Date.now() + 5 * 60 * 1000);
+                                      setOtpResendAvailableAt(data.resendAvailableAt || Date.now() + 60 * 1000);
+                                      setOtpStatusMessage(data.message || OTP_UI_MESSAGES.SENT);
+                                      setOtpAttemptsRemaining(null);
+                                      setVerificationCodeInput('');
 
                                       setIsSendingCode(false);
                                       setVerificationStep('code');
@@ -4214,152 +4262,96 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                                       <svg className="animate-spin h-4 w-4 text-white" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
                                       <span>{ui.sendingCodeBtn}</span>
                                     </>
+                                  ) : isModalEmailAlreadyVerified ? (
+                                    <span>Accéder au comparatif 3e Pilier</span>
                                   ) : (
-                                    <span>{ui.receiveCodeBtn}</span>
+                                    <span>Recevoir mon code par SMS</span>
                                   )}
                                 </button>
                               </div>
                             ) : (
-                              <div className="space-y-4">
-                                {codeSentByEmail ? (
-                                  <div className="bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 p-3.5 rounded-xl leading-relaxed flex items-start space-x-2.5 shadow-2xs">
-                                    <span className="text-base leading-none">📬</span>
-                                    <div>
-                                      <strong className="font-bold text-emerald-950 block mb-0.5">{ui.codeSentTitle || "Code envoyé par e-mail !"}</strong>
-                                      <span className="text-[11px] text-emerald-900">{ui.codeSentBody.replace('{email}', formData.email)} N'oubliez pas de vérifier vos spams ou courriers indésirables.</span>
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <div className="bg-amber-50/90 border border-amber-300 text-xs text-amber-950 p-3.5 rounded-xl leading-relaxed space-y-2.5 shadow-2xs">
-                                    <div className="flex items-start space-x-2.5">
-                                      <span className="text-base leading-none">⚡</span>
-                                      <div className="flex-1">
-                                        <strong className="font-bold text-amber-950 block mb-0.5">Mode démonstration / E-mail non envoyé</strong>
-                                        <p className="text-[11px] text-amber-900 leading-snug">
-                                          Le service d'envoi d'e-mails (SMTP) n'est pas actif dans cet environnement de prévisualisation. Votre code de sécurité a été généré ci-dessous pour débloquer votre comparatif :
-                                        </p>
-                                      </div>
-                                    </div>
-                                    {fallbackDevCode && (
-                                      <div className="flex items-center justify-between bg-white border border-amber-200 rounded-xl p-2.5 shadow-2xs">
-                                        <span className="text-[11px] font-semibold text-fennec-dark">Code de vérification :</span>
-                                        <div className="flex items-center space-x-2">
-                                          <span className="font-mono text-base font-black tracking-widest text-fennec-terracotta bg-amber-50 px-2.5 py-1 rounded-lg border border-amber-200">
-                                            {fallbackDevCode}
-                                          </span>
-                                          <button
-                                            type="button"
-                                            onClick={() => setVerificationCodeInput(fallbackDevCode)}
-                                            className="text-[11px] font-bold text-fennec-terracotta hover:underline cursor-pointer"
-                                          >
-                                            Insérer
-                                          </button>
-                                        </div>
-                                      </div>
-                                    )}
-                                  </div>
-                                )}
-
-                                <div className="space-y-1">
-                                  <label className="text-[10px] font-black text-fennec-brown uppercase tracking-wider block">{ui.enterCodeLabel}</label>
-                                  <input 
-                                    type="text" 
-                                    maxLength={4}
-                                    placeholder="Ex: 8392"
-                                    value={verificationCodeInput}
-                                    onChange={(e) => setVerificationCodeInput(e.target.value)}
-                                    className="w-full text-center tracking-[0.5em] font-mono bg-white border border-fennec-cream/80 rounded-xl px-3 py-3 text-sm text-fennec-dark focus:ring-1 focus:ring-fennec-terracotta"
-                                  />
-                                </div>
-
-                                {verificationError && (
-                                  <div className="text-[11px] font-semibold text-fennec-red bg-red-50 p-2.5 rounded-xl border border-red-200">
-                                    {verificationError}
-                                  </div>
-                                )}
-
-                                <button
-                                  type="button"
-                                  disabled={isSendingCode}
-                                  onClick={async () => {
-                                    if (!verificationCodeInput || verificationCodeInput.length < 4) {
-                                      setVerificationError(ui.errEnter4Digits);
+                              <SmsOtpCodeStep
+                                phoneDisplay={validateInternationalPhone(formData.phone, phoneDialCode).international || formData.phone}
+                                codeValue={verificationCodeInput}
+                                onCodeChange={(v) => {
+                                  setVerificationCodeInput(v);
+                                  if (verificationError) setVerificationError(null);
+                                }}
+                                expiresAtMs={otpExpiresAt}
+                                resendAvailableAtMs={otpResendAvailableAt}
+                                statusMessage={otpStatusMessage}
+                                errorMessage={verificationError}
+                                isVerifying={isSendingCode}
+                                isResending={isSendingCode}
+                                isVerified={isModalEmailAlreadyVerified}
+                                attemptsRemaining={otpAttemptsRemaining}
+                                verifyButtonLabel={ui.validateCodeBtn || 'Valider mon code SMS'}
+                                editDetailsLabel={ui.editDetailsBtn || 'Modifier mes coordonnées'}
+                                onEditDetails={() => {
+                                  setVerificationStep('details');
+                                  setVerificationError(null);
+                                }}
+                                onVerify={async () => {
+                                  const cleanCode = verificationCodeInput.replace(/\D/g, '');
+                                  if (cleanCode.length !== 6) {
+                                    setVerificationError(OTP_UI_MESSAGES.INCORRECT);
+                                    return;
+                                  }
+                                  setVerificationError(null);
+                                  setIsSendingCode(true);
+                                  try {
+                                    const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
+                                    const targetPhone = phoneCheck.e164 || formData.phone;
+                                    const { ok, data } = await verifySmsOtp({
+                                      phone: targetPhone,
+                                      phoneDialCode,
+                                      code: cleanCode,
+                                      challengeToken: otpChallengeToken,
+                                    });
+                                    setIsSendingCode(false);
+                                    if (!ok || !data.verified) {
+                                      setVerificationError(data.error || OTP_UI_MESSAGES.INCORRECT);
+                                      setOtpAttemptsRemaining(typeof data.attemptsRemaining === 'number' ? data.attemptsRemaining : null);
                                       return;
                                     }
-                                    setVerificationError(null);
-                                    setIsSendingCode(true);
-
-                                    try {
-                                      const { ok, data } = await verifyVerificationCode({
-                                        channel: 'email',
-                                        email: formData.email,
-                                        code: verificationCodeInput,
-                                        verificationToken,
-                                      });
-                                      setIsSendingCode(false);
-
-                                      if (!ok || !data.verified) {
-                                        setVerificationError(data.error || ui.errIncorrectCode);
-                                        return;
-                                      }
-
-                                      verifiedEmailRef.current = formData.email.trim().toLowerCase();
-                                      setIsEmailVerified(true);
-                                      setIsAnalyzing(true);
-                                    } catch {
-                                      setIsSendingCode(false);
-                                      setVerificationError(ui.errVerifyCode);
+                                    verifiedEmailRef.current = formData.email.trim().toLowerCase();
+                                    setVerifiedPhoneE164(data.phone || targetPhone);
+                                    setIsEmailVerified(true);
+                                    setOtpStatusMessage(data.message || OTP_UI_MESSAGES.VERIFIED);
+                                    setIsAnalyzing(true);
+                                  } catch {
+                                    setIsSendingCode(false);
+                                    setVerificationError(ui.errVerifyCode);
+                                  }
+                                }}
+                                onResend={async () => {
+                                  const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
+                                  const targetPhone = phoneCheck.e164 || formData.phone;
+                                  setIsSendingCode(true);
+                                  setVerificationError(null);
+                                  try {
+                                    const { ok, data } = await sendSmsOtp({
+                                      phone: targetPhone,
+                                      phoneDialCode,
+                                      isResend: true,
+                                    });
+                                    setIsSendingCode(false);
+                                    if (!ok || !data.success) {
+                                      setVerificationError(data.error || ui.errSendingCode);
+                                      return;
                                     }
-                                  }}
-                                  className="w-full py-3 bg-fennec-red hover:bg-red-600 text-white font-display font-bold rounded-xl text-xs uppercase tracking-wider transition-all shadow-md shadow-fennec-red/25 flex items-center justify-center cursor-pointer"
-                                >
-                                  {isSendingCode ? ui.verifyingBtn : ui.validateCodeBtn}
-                                </button>
-
-                                <div className="flex items-center justify-between pt-1 text-[11px]">
-                                  <button 
-                                    type="button"
-                                    onClick={() => setVerificationStep('details')}
-                                    className="text-fennec-dark/60 hover:text-fennec-dark underline font-semibold cursor-pointer"
-                                  >
-                                    {ui.editDetailsBtn}
-                                  </button>
-                                  <button 
-                                    type="button"
-                                    disabled={isSendingCode}
-                                    onClick={async () => {
-                                      const phoneCheck = validateInternationalPhone(formData.phone, phoneDialCode);
-                                      setIsSendingCode(true);
-                                      setVerificationError(null);
-                                      try {
-                                        const { ok, data } = await dispatchVerificationCode({
-                                          channel: 'email',
-                                          email: formData.email,
-                                          firstName: formData.firstName,
-                                          lastName: formData.lastName,
-                                          phone: phoneCheck.e164 || formData.phone,
-                                        });
-                                        setIsSendingCode(false);
-                                        if (ok && data.success) {
-                                          if (data.verificationToken) setVerificationToken(data.verificationToken);
-                                          const isDelivered = !!data.emailSent;
-                                          setCodeSentByEmail(isDelivered);
-                                          const fallback = data.fallbackCode || data.devCodeNotice || null;
-                                          setFallbackDevCode(fallback);
-                                          if (!isDelivered && fallback) {
-                                            setVerificationCodeInput(fallback);
-                                          }
-                                        }
-                                      } catch {
-                                        setIsSendingCode(false);
-                                      }
-                                    }}
-                                    className="text-fennec-terracotta hover:text-fennec-dark underline font-bold cursor-pointer"
-                                  >
-                                    {isSendingCode ? "Envoi..." : "Renvoyer le code"}
-                                  </button>
-                                </div>
-                              </div>
+                                    setOtpChallengeToken(data.challengeToken || null);
+                                    setOtpExpiresAt(data.expiresAt || Date.now() + 5 * 60 * 1000);
+                                    setOtpResendAvailableAt(data.resendAvailableAt || Date.now() + 60 * 1000);
+                                    setOtpStatusMessage(data.message || OTP_UI_MESSAGES.RESENT);
+                                    setOtpAttemptsRemaining(null);
+                                    setVerificationCodeInput('');
+                                  } catch {
+                                    setIsSendingCode(false);
+                                    setVerificationError(ui.errContactServer);
+                                  }
+                                }}
+                              />
                             )}
 
                             {/* Balloon notification from Fenny */}
@@ -5055,9 +5047,16 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                           compact
                           phone={formData.phone}
                           phoneDialCode={phoneDialCode}
+                          verifiedPhoneE164={verifiedPhoneE164}
                           onPhoneChange={(val, dial) => {
                             setFormData((prev) => ({ ...prev, phone: val }));
                             setPhoneDialCode(dial);
+                            const check = validateInternationalPhone(val, dial);
+                            if (verifiedPhoneE164 && check.valid && check.e164 && check.e164 !== verifiedPhoneE164) {
+                              setVerifiedPhoneE164(null);
+                              setIsEmailVerified(false);
+                              clearStoredOtpProofToken();
+                            }
                           }}
                           address={address}
                           onAddressChange={setAddress}
@@ -5133,7 +5132,7 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                         <button
                           type="button"
                           disabled={modalIsSendingCode || isSubmittingModal}
-                          onClick={handleModalSendCode}
+                          onClick={() => handleModalSendCode(false)}
                           className="w-full py-3.5 bg-fennec-terracotta hover:bg-fennec-dark text-white font-display font-extrabold text-sm rounded-full shadow-md shadow-fennec-terracotta/20 transition-all flex items-center justify-center space-x-2 cursor-pointer disabled:opacity-60"
                         >
                           {isModalEmailAlreadyVerified ? (
@@ -5155,8 +5154,8 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                             </>
                           ) : (
                             <>
-                              <Mail className="w-4 h-4" />
-                              <span>{ui.modalReceiveCodeBtn}</span>
+                              <PhoneCall className="w-4 h-4" />
+                              <span>Recevoir mon code par SMS</span>
                             </>
                           )}
                         </button>
@@ -5166,104 +5165,30 @@ export default function LifePensionComparator({ isEmbedded = false, onStartQuiz,
                       </div>
                     </div>
                   ) : (
-                    <div className="space-y-4">
-                      {modalCodeSentByEmail ? (
-                        <div className="bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 p-3.5 rounded-xl leading-relaxed flex items-start space-x-2.5 shadow-2xs">
-                          <span className="text-base leading-none">📬</span>
-                          <div>
-                            <strong className="font-bold text-emerald-950 block mb-0.5">{ui.modalCodeSentTitle || "Code envoyé par e-mail !"}</strong>
-                            <span className="text-[11px] text-emerald-900">{ui.modalCodeSentBody.replace('{email}', formData.email)} Pensez à vérifier vos dossiers spams / courriers indésirables.</span>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="bg-amber-50/90 border border-amber-300 text-xs text-amber-950 p-3.5 rounded-xl leading-relaxed space-y-2.5 shadow-2xs">
-                          <div className="flex items-start space-x-2.5">
-                            <span className="text-base leading-none">⚡</span>
-                            <div className="flex-1">
-                              <strong className="font-bold text-amber-950 block mb-0.5">Mode démonstration / E-mail non envoyé</strong>
-                              <p className="text-[11px] text-amber-900 leading-snug">
-                                Le service d'envoi d'e-mails (SMTP) n'est pas actif dans cet environnement de prévisualisation. Votre code d'accès a été généré ci-dessous pour continuer :
-                              </p>
-                            </div>
-                          </div>
-                          {modalFallbackDevCode && (
-                            <div className="flex items-center justify-between bg-white border border-amber-200 rounded-xl p-2.5 shadow-2xs">
-                              <span className="text-[11px] font-semibold text-fennec-dark">Votre code :</span>
-                              <div className="flex items-center space-x-2">
-                                <span className="font-mono text-base font-black tracking-widest text-fennec-terracotta bg-amber-50 px-2.5 py-1 rounded-lg border border-amber-200">
-                                  {modalFallbackDevCode}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => setModalVerificationCodeInput(modalFallbackDevCode)}
-                                  className="text-[11px] font-bold text-fennec-terracotta hover:underline cursor-pointer"
-                                >
-                                  Insérer
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      <div className="space-y-1">
-                        <label className="text-[10px] font-black text-fennec-brown uppercase tracking-wider block">{ui.enterCodeLabel}</label>
-                        <input 
-                          type="text" 
-                          maxLength={4}
-                          placeholder="Ex: 8392"
-                          value={modalVerificationCodeInput}
-                          onChange={(e) => setModalVerificationCodeInput(e.target.value)}
-                          className="w-full text-center tracking-[0.5em] font-mono bg-white border border-fennec-cream/80 rounded-xl px-3 py-3 text-sm text-fennec-dark focus:ring-1 focus:ring-fennec-terracotta"
-                        />
-                      </div>
-
-                      {formError && (
-                        <div className="text-[11px] font-semibold text-fennec-red bg-red-50 p-2.5 rounded-xl border border-red-200">
-                          {formError}
-                        </div>
-                      )}
-
-                      <button
-                        type="button"
-                        disabled={modalIsSendingCode || isSubmittingModal}
-                        onClick={handleModalVerifyCode}
-                        className="w-full py-3.5 bg-fennec-terracotta hover:bg-fennec-dark text-white font-display font-extrabold text-sm rounded-full shadow-md shadow-fennec-terracotta/20 transition-all flex items-center justify-center space-x-2 cursor-pointer"
-                      >
-                        {modalIsSendingCode || isSubmittingModal ? (
-                          <>
-                            <svg className="animate-spin h-4 w-4 text-white" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
-                            <span>{ui.verifyingBtn}</span>
-                          </>
-                        ) : (
-                          <>
-                            <CheckCircle2 className="w-4 h-4" />
-                            <span>{ui.modalValidateCodeBtn}</span>
-                          </>
-                        )}
-                      </button>
-
-                      <div className="flex items-center justify-between pt-1 text-xs font-bold">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setModalVerificationStep('details');
-                            setFormError(null);
-                          }}
-                          className="text-fennec-dark/60 hover:text-fennec-terracotta underline cursor-pointer"
-                        >
-                          {ui.editDetailsBtn}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={modalIsSendingCode || isSubmittingModal}
-                          onClick={handleModalSendCode}
-                          className="text-fennec-terracotta hover:text-fennec-dark underline cursor-pointer"
-                        >
-                          {modalIsSendingCode ? "Envoi..." : "Renvoyer le code"}
-                        </button>
-                      </div>
-                    </div>
+                    <SmsOtpCodeStep
+                      phoneDisplay={validateInternationalPhone(formData.phone, phoneDialCode).international || formData.phone}
+                      codeValue={modalVerificationCodeInput}
+                      onCodeChange={(v) => {
+                        setModalVerificationCodeInput(v);
+                        if (formError) setFormError(null);
+                      }}
+                      expiresAtMs={modalOtpExpiresAt}
+                      resendAvailableAtMs={modalOtpResendAvailableAt}
+                      statusMessage={modalOtpStatusMessage}
+                      errorMessage={formError}
+                      isVerifying={modalIsSendingCode || isSubmittingModal}
+                      isResending={modalIsSendingCode}
+                      isVerified={isModalEmailAlreadyVerified}
+                      attemptsRemaining={modalOtpAttemptsRemaining}
+                      verifyButtonLabel={ui.modalValidateCodeBtn || 'Valider et confirmer mon offre'}
+                      editDetailsLabel={ui.editDetailsBtn || 'Modifier mes coordonnées'}
+                      onEditDetails={() => {
+                        setModalVerificationStep('details');
+                        setFormError(null);
+                      }}
+                      onVerify={handleModalVerifyCode}
+                      onResend={() => handleModalSendCode(true)}
+                    />
                   )}
                 </div>
               ) : (
